@@ -38,13 +38,27 @@ def settings(args):
 def remote_holds(repo, remote, url):
     """The commits of this clone that the place a push goes to holds now, asked of that place itself
     (`git ls-remote`). None when it cannot be asked. The clone's remote-tracking refs are never read:
-    they say what a remote held at the last fetch, perhaps under another URL."""
+    they say what a remote held at the last fetch, perhaps under another URL.
+    git can turn a URL into another one (`url.<base>.insteadOf`, and `pushInsteadOf` for a push alone),
+    so a URL is asked only when git says it asks that URL as written. url is the one the push goes to,
+    as git gives it to the hook, or the push URL git names for the remote."""
+    named = True
     if not url and remote:
         r = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "--push", "--all", remote],
                            capture_output=True, text=True)
-        urls = r.stdout.splitlines() if r.returncode == 0 else [remote]   # no such name: git was given a URL
+        named = r.returncode == 0                                         # no such name: git was given a URL
+        urls = r.stdout.splitlines() if named else [remote]
         url = urls[0] if len(urls) == 1 else None
     if not url:
+        return None
+    if not named:                          # a push turns this URL into another one: that one is not known here
+        r = subprocess.run(["git", "-C", str(repo), "config", "-z", "--get-regexp", r"^url\..*\.pushinsteadof$"],
+                           capture_output=True)
+        starts = [rule.partition(b"\n")[2] for rule in r.stdout.split(b"\0") if rule]
+        if r.returncode not in (0, 1) or any(os.fsencode(url).startswith(start) for start in starts):
+            return None
+    r = subprocess.run(["git", "-C", str(repo), "ls-remote", "--get-url", "--", url], capture_output=True, text=True)
+    if r.returncode != 0 or r.stdout != url + "\n":                       # ls-remote would ask another place
         return None
     r = subprocess.run(["git", "-C", str(repo), "ls-remote", "--", url], capture_output=True, text=True,
                        env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))

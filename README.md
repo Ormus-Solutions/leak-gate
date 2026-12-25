@@ -125,7 +125,9 @@ The last line of a run says how much it scanned: `1 staged file(s)`, `4 indexed 
 - the commit git says the remote has under the pushed ref (the fourth field of the hook's line), when this clone holds that commit;
 - the commits the remote itself names when asked (`git ls-remote` on the URL of the push), when this clone holds them. This is one more connection to the remote for each push.
 
-The clone's remote-tracking refs (`origin/main`) are never read: they say what a remote held at the last fetch, and after `git remote set-url` they describe another place. When the remote cannot be asked, the run says so (`the remote cannot be asked what it holds`) and only the first source counts; for a new ref that means each commit the ref reaches. With the older hook line `exec leak-gate scan --push "$1"` the URL is the push URL of that remote; a remote with more than one push URL is not asked.
+git can turn a URL into another one before it connects (`url.<base>.insteadOf`, and `url.<base>.pushInsteadOf` for a push alone), in any config file it reads. That is the set-up for "fetch from a mirror, push to the real place". The remote is asked only when git says it asks the URL of the push as written (`git ls-remote --get-url`); when a rule would turn that URL into another one, the remote is not asked, so a mirror never answers for the place the push goes to. A rule that only turns the remote's URL into the URL of the push changes nothing here.
+
+The clone's remote-tracking refs (`origin/main`) are never read: they say what a remote held at the last fetch, and after `git remote set-url` they describe another place. When the remote cannot be asked, the run says so (`the remote cannot be asked what it holds`) and only the first source counts; for a new ref that means each commit the ref reaches. With the older hook line `exec leak-gate scan --push "$1"` the URL is the push URL of that remote; a remote with more than one push URL is not asked. When `$1` is a URL and not a name (`git push <url>`), the older line cannot tell where a `pushInsteadOf` rule sends the push, so under such a rule the remote is not asked.
 
 **A run that cannot tell what to scan ends with exit code 2**, never with 0 hits:
 
@@ -256,7 +258,7 @@ Run with Python 3.14.7 and git 2.55.0 on Linux. The lock uses `fcntl`, so Window
 bash scripts/check.sh
 ```
 
-The gate checks that each file parses, runs the tests (103, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The gate checks that each file parses, runs the tests (108, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
