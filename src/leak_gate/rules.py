@@ -6,6 +6,11 @@ Term list, one term per line:
   - any other line is a whole word (no word character on either side)
   - every term is case-insensitive
   - a leading `people:` is dropped; the rest of the line is the term
+  - a term with a character that does not show (a control or format character other than a tab,
+    U+200C and U+200D) is an error: such a term matches nothing a person would type
+
+Both files are UTF-8 text; a byte order mark at the start is dropped. A file with a NUL character
+(UTF-16 or UTF-32 text) is an error.
 
 Allow file, one rule per line, # comments:
   <regex>                                   strip it from every scanned line (a reviewed public context)
@@ -13,15 +18,18 @@ Allow file, one rule per line, # comments:
                                             strip it only when every given condition holds:
                                             path (repo-relative, case-sensitive), file (whole file
                                             text), line (the line). strip/file/line are case-insensitive.
-The stripped text is replaced with a space; the terms are tested on what is left.
+The stripped text is replaced with a space; the terms are tested on what is left. A rule that matches
+no text at some place (`x*`, a lookahead) strips nothing there.
 
 No message from this module holds a term or a rule: only a line number and an error type.
 """
 import re
+import unicodedata
 from pathlib import Path
 
 RX_CHARS = set("\\|*+?[](){}^$")
 PEOPLE = "people:"
+JOINERS = "\t\u200c\u200d"          # a tab, and the two characters that join letters in some scripts
 
 
 class ListError(Exception):
@@ -30,9 +38,12 @@ class ListError(Exception):
 
 def _lines(path, what):
     try:
-        return Path(path).expanduser().read_text(encoding="utf-8").splitlines()
+        text = Path(path).expanduser().read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as e:
         raise ListError("cannot read the %s (%s)" % (what, type(e).__name__))
+    if "\0" in text:
+        raise ListError("cannot read the %s (it is not UTF-8 text)" % what)
+    return text.splitlines()
 
 
 def load_terms(path):
@@ -45,6 +56,9 @@ def load_terms(path):
             t = t[len(PEOPLE):].strip()
             if not t:
                 continue
+        for c in t:
+            if c not in JOINERS and unicodedata.category(c) in ("Cc", "Cf"):
+                raise ListError("line %d of the term list holds a character that does not show (U+%04X)" % (n, ord(c)))
         rx = t if RX_CHARS & set(t) else r"(?<![\w])" + re.escape(t) + r"(?![\w])"
         try:
             terms.append(re.compile(rx, re.I))
@@ -87,5 +101,5 @@ def apply_allow(rules, line, rel="", filetext=None):
                 continue
         if r["line"] and not r["line"].search(line):
             continue
-        line = r["strip"].sub(" ", line)
+        line = r["strip"].sub(lambda m: " " if m.group() else "", line)
     return line

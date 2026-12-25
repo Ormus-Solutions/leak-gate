@@ -819,15 +819,15 @@ class Watching(Case):
         self.assertTrue(status["ok"])
         self.assertFalse(status["alert_open"])
 
-    def test_a_second_run_at_the_same_moment_steps_aside(self):
+    def test_a_second_run_at_the_same_moment_scans_nothing_and_exits_2(self):
         import fcntl
         self.watched("one")
         self.gate("watch")
         with open(self.state / ".lock", "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             rc, out = self.gate("watch")
-            self.assertEqual(rc, 0)
-            self.assertIn("another run holds the state folder", out)
+            self.assertEqual(rc, 2)
+            self.assertIn("another run holds the state folder: nothing scanned", out)
             self.assertEqual(self.gate("ack")[0], 2)
         self.assertIn("one: ok", self.gate("watch")[1])
 
@@ -1225,6 +1225,7 @@ class Reach(Case):
         rc, out = self.gate("watch")
         self.assertEqual(rc, 1, out)
         self.assertIn("one: ok, 2 file(s), 2 commit(s), 2 hit(s)", out)
+        self.assertIn("; not scanned: 1 submodule(s)\n", out)
 
     def test_watch_that_scans_no_commit_where_one_is_new_exits_2(self):
         (one, _), = self.watched("one")
@@ -1237,6 +1238,160 @@ class Reach(Case):
         self.assertEqual(rc, 2, said)
         self.assertIn("one: scan failed; tips not advanced, will retry", self.alerts()[-1])
         self.assertEqual(self.gate("watch")[0], 1)                     # the next run scans the commit
+
+    def test_watch_since_that_is_no_date_exits_2(self):
+        import json
+        (one, _), = self.watched("one")
+        old = self.commit(one, "a.txt", "ask %s\n" % WORD, "add a")
+        self.commit(one, "a.txt", "gone\n", "clean a")
+        for since in ("not-a-date", "garbage", "32/13/2026", "2026-13-32", "20260101", "yesterday", "0000-01-01", ""):
+            with self.subTest(since=since):
+                rc, out = self.gate("watch", "--since", since)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("--since takes a date as YYYY-MM-DD", out)
+                self.assertFalse((self.state / "one.tips").exists())
+                self.assertFalse(json.loads((self.state / "status.json").read_text())["ok"])
+        rc, out = self.gate("watch", "--since", "2000-01-01")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("one: ok, 2 file(s), 3 commit(s), 1 hit(s)", out)
+        self.assertIn("a.txt:1 in commit %s" % old[:12], self.alerts()[-1])
+
+    def test_watch_since_counts_from_the_start_of_that_day(self):
+        self.env["GIT_COMMITTER_DATE"] = "2021-05-31T23:59:59"
+        (one, _), = self.watched("one")
+        self.commit(one, "a.txt", "host %s\n" % HOST, "add a")
+        self.commit(one, "a.txt", "gone\n", "clean a")
+        self.env["GIT_COMMITTER_DATE"] = "2021-06-01T00:00:01"
+        new = self.commit(one, "b.txt", "ask %s\n" % WORD, "add b")
+        self.commit(one, "b.txt", "gone\n", "clean b")
+        rc, out = self.gate("watch", "--since", "2021-06-01")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("one: ok, 3 file(s), 2 commit(s), 1 hit(s)", out)
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("b.txt:1 in commit %s" % new[:12], self.alerts()[0])
+
+    def test_watch_counts_a_file_of_the_tree_it_did_not_scan(self):
+        (one, _), = self.watched("one")
+        self.commit(one, "a.bin", "ask %s\n\0\n" % WORD, "add a")
+        rc, out = self.gate("watch")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"one: ok, 1 file\(s\), 2 commit\(s\), 0 hit\(s\), main \w+; not scanned: 1 binary file\(s\)\n")
+
+    def test_watch_takes_relative_paths_from_the_folder_it_runs_in(self):
+        one, _ = self.scratch("one")
+        (self.tmp / "repos.txt").write_text("site one.git\n")
+        for _ in range(2):
+            rc, out = self.gate("watch", "--repos", "repos.txt", "--state", "st", cwd=self.tmp)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("site: ok", out)
+        self.assertTrue((self.tmp / "st" / "clones" / "site").is_dir())
+        self.commit(one, "a.txt", "ask %s\n" % WORD, "add a")
+        self.assertEqual(self.gate("watch", "--repos", "repos.txt", "--state", "st", cwd=self.tmp)[0], 1)
+        self.assertIn("site: listed term at a.txt:1", (self.tmp / "st" / "ALERT").read_text())
+
+    def test_watch_reads_a_repos_file_with_a_byte_order_mark(self):
+        _, remote = self.scratch("one")
+        (self.cfg / "repos.txt").write_text("\ufeff%s\n" % remote, encoding="utf-8")
+        rc, out = self.gate("watch")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("one: ok, 1 file(s), 1 commit(s)", out)
+
+    # --- the lists
+
+    def staged(self):
+        work, _ = self.scratch("one")
+        (work / "a.txt").write_text("ask %s\n" % WORD)
+        self.git(work, "add", "a.txt")
+        return work
+
+    def test_a_list_with_a_byte_order_mark_keeps_its_first_term(self):
+        work = self.staged()
+        for n, text in enumerate(("\ufeff%s\nother\n" % WORD, "\ufeff%s\n" % WORD, "\ufeff# a comment\n%s\n" % WORD)):
+            with self.subTest(n=n):
+                (self.cfg / "terms.txt").write_text(text, encoding="utf-8")
+                rc, out = self.gate("scan", "--staged", cwd=work)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("a.txt:1: a term on the list", out)
+        self.assertIn("1 staged file(s), 1 term(s), 1 hit(s)", out)      # the marked comment is no term
+
+    def test_an_allow_file_with_a_byte_order_mark_keeps_its_first_rule(self):
+        work = self.staged()
+        (self.cfg / "allow.txt").write_text("\ufeffstrip=ask \\w+\tpath=^a\\.txt$\n", encoding="utf-8")
+        rc, out = self.gate("scan", "--staged", cwd=work)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_list_in_another_encoding_exits_2(self):
+        work = self.staged()
+        for name in ("terms.txt", "allow.txt"):
+            for encoding in ("utf-16", "utf-16-le", "utf-16-be", "utf-32-le"):
+                with self.subTest(name=name, encoding=encoding):
+                    (self.cfg / name).write_bytes(TERMS.encode(encoding))
+                    rc, out = self.gate("scan", "--staged", cwd=work)
+                    self.assertEqual(rc, 2, out)
+                    self.assertIn("leak-gate: cannot read the %s" % ("term list" if name == "terms.txt" else "allow file"), out)
+            (self.cfg / name).write_text(TERMS)
+        (self.cfg / "allow.txt").unlink()
+        self.assertEqual(self.gate("scan", "--staged", cwd=work)[0], 1)
+
+    def test_a_term_with_a_character_that_does_not_show_exits_2(self):
+        work = self.staged()
+        for mark in ("\u200b", "\u200e", "\u00ad", "\u2060", "\ufeff", "\x08"):
+            with self.subTest(mark=ascii(mark)):
+                (self.cfg / "terms.txt").write_text("fine\n%s%s%s\n" % (WORD[:4], mark, WORD[4:]), encoding="utf-8")
+                rc, out = self.gate("scan", "--staged", cwd=work)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("line 2 of the term list holds a character that does not show (U+%04X)" % ord(mark), out)
+        # U+200C and U+200D join letters in some scripts: such a term stays, and matches the same text
+        joined = "\u0645\u06cc\u200c\u062e"
+        (self.cfg / "terms.txt").write_text("%s\n" % joined, encoding="utf-8")
+        (work / "a.txt").write_text("see %s here\n" % joined, encoding="utf-8")
+        self.git(work, "add", "a.txt")
+        rc, out = self.gate("scan", "--staged", cwd=work)
+        self.assertEqual(rc, 1, out)
+
+    def test_an_allow_rule_that_matches_no_text_removes_nothing(self):
+        work = self.staged()
+        for rule in ("x*", "(?=n)", "|", "strip=q?\tpath=a"):
+            with self.subTest(rule=rule):
+                (self.cfg / "allow.txt").write_text(rule + "\n")
+                rc, out = self.gate("scan", "--staged", cwd=work)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("a.txt:1: a term on the list", out)
+
+    # --- the invariant
+
+    def test_no_mode_passes_on_nothing_where_something_is(self):
+        """Each mode prints how many files or commits it scanned. When the list of them comes back empty
+        while a file or a commit is there, the run ends with exit code 2, never with a count of 0."""
+        work, remote = self.scratch("one")
+        (self.cfg / "repos.txt").write_text("%s\n" % remote)
+        old = self.tip(work)
+        repo = ["--repo", str(work)]
+
+        def run(lister, *args, stdin=""):
+            with self.blind(lister):
+                rc, out = self.inside(*args, stdin=stdin)
+            self.assertEqual(rc, 2, "%s without %s: %s" % (args, lister, out))
+            self.assertNotIn(" hit(s)", out.replace("scan failed", ""))
+            return self.inside(*args, stdin=stdin)
+
+        self.assertIn("leak-gate: 1 indexed file(s), 2 term(s), 0 hit(s)\n", run("ls-files", "scan", "--all", *repo)[1])
+        self.assertIn("leak-gate: 0 staged file(s), 2 term(s), 0 hit(s)\n", run("ls-files", "scan", "--staged", *repo)[1])
+        (work / "b.txt").write_text("fine\n")
+        self.git(work, "add", "b.txt")
+        self.assertIn("leak-gate: 1 staged file(s), 2 term(s), 0 hit(s)\n", run("ls-files", "scan", "--staged", *repo)[1])
+        self.assertIn("leak-gate: 2 indexed file(s), 2 term(s), 0 hit(s)\n", run("ls-files", "scan", "--all", *repo)[1])
+        self.git(work, "commit", "-q", "-m", "add b")
+        line = "refs/heads/main %s refs/heads/main %s\n" % (self.tip(work), old)
+        self.assertIn("leak-gate: 1 commit(s) to push, 2 term(s), 0 hit(s)\n",
+                      run("rev-list", "scan", "--push", "origin", *repo, stdin=line)[1])
+        self.assertIn("one: ok, 1 file(s), 1 commit(s), 0 hit(s), main", run("ls-tree", "watch")[1])
+        self.assertEqual(self.gate("ack")[0], 0)
+        self.git(work, "push", "-q", "origin", "main")
+        self.assertIn("one: ok, 1 commit(s), 0 hit(s), main", run("rev-list", "watch")[1])
+        (self.state / "one.tips").unlink()
+        self.assertEqual(self.gate("ack")[0], 0)
+        self.assertIn("one: ok, 2 file(s), 2 commit(s), 0 hit(s), main", run("rev-list", "watch")[1])
 
 
 if __name__ == "__main__":

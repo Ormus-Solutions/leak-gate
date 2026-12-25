@@ -8,6 +8,7 @@ State folder:
   ALERT              the open alerts; it stays until `leak-gate ack` moves it away
   status.json        the last run
 """
+import datetime
 import fcntl
 import json
 import os
@@ -30,7 +31,7 @@ class ReposError(Exception):
 def load_repos(path):
     """One repo per line: `URL` or `NAME URL`. # lines ignored. The name defaults to the URL's last part."""
     try:
-        lines = Path(path).expanduser().read_text(encoding="utf-8").splitlines()
+        lines = Path(path).expanduser().read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeError) as e:
         raise ReposError("cannot read the repos file (%s)" % type(e).__name__)
     repos = {}
@@ -44,10 +45,23 @@ def load_repos(path):
         name = parts[0] if len(parts) == 2 else re.sub(r"\.git$", "", url.rstrip("/")).rsplit("/", 1)[-1].rsplit(":", 1)[-1]
         if not NAME.match(name) or name in repos:
             raise ReposError("line %d of the repos file: the name is not usable or is used twice" % n)
+        if "://" not in url and ":" not in url.split("/")[0]:      # a local path, as git reads it
+            url = os.path.abspath(url)
         repos[name] = url
     if not repos:
         raise ReposError("the repos file names no repo")
     return repos
+
+
+def day_start(text):
+    """The first second of the day YYYY-MM-DD in local time, as seconds since 1970, or None when text is
+    no such date. git is never given the text: it reads a date it does not know as now, without a word."""
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return datetime.datetime.combine(datetime.date.fromisoformat(text), datetime.time()).timestamp()
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
 
 
 def lock(state):
@@ -118,8 +132,9 @@ class Watch:
                 base = ""
                 if main_new:
                     files = scanner.tree(clone, main_new)
-                    if since:
-                        base = git(clone, "rev-list", "-1", "--before=" + since, main_new).strip()
+                    if since is not None:       # the first commit git lists that is older than since
+                        dated = (line.split() for line in git(clone, "rev-list", "--timestamp", main_new).splitlines())
+                        base = next((sha for stamp, sha in dated if int(stamp) < since), "")
                 count = scanner.commits(clone, tips, [base] if base else [])
             else:
                 old = [s for s in tips_f.read_text().split() if ID.fullmatch(s) and commit_of(clone, s)]
@@ -136,18 +151,27 @@ class Watch:
             self.alert("%s: listed term at %s:%s in commit %s" % (name, shown(path), n, sha))
         tips_f.write_text("\n".join(tips) + "\n")
         main_f.write_text(main_new + "\n")
-        return "ok, %s%d commit(s), %d hit(s), %s %s" % ("" if files is None else "%d file(s), " % files, count,
-                                                         len(scanner.hits), head or "no default branch", main_new[:12]), True
+        return "ok, %s%d commit(s), %d hit(s), %s %s%s" % (
+            "" if files is None else "%d file(s), " % files, count, len(scanner.hits),
+            head or "no default branch", main_new[:12], scanner.skipped()), True
 
 
 def run(list_path, allow_path, repos_path, state, since=None, say=print):
-    """One run. Exit code: 0 clean, 1 this run raised an alert, 2 something could not be scanned."""
-    state = Path(state)
+    """One run. Exit code: 0 clean, 1 this run raised an alert, 2 something could not be scanned.
+    since is a date as YYYY-MM-DD."""
+    state = Path(state).resolve()
     held = lock(state)
     if held is None:
-        say("leak-gate: another run holds the state folder")
-        return 0
+        say("leak-gate: another run holds the state folder: nothing scanned")
+        return 2
     w = Watch(state, say)
+    if since is not None:
+        since = day_start(since)
+        if since is None:
+            reason = "--since takes a date as YYYY-MM-DD: nothing scanned"
+            say("leak-gate: %s" % reason)
+            w.status(ok=False, reason=reason)
+            return 2
     try:
         terms = rules.load_terms(list_path)
         allow = rules.load_allow(allow_path) if allow_path else []

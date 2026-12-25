@@ -106,9 +106,7 @@ def scan(args, cfg):
     for sha, path, n in scanner.hits:
         where = "" if args.push is None else "commit %s " % sha
         print("leak-gate: %s%s:%s: a term on the list" % (where, shown(path), n))
-    skipped = ["%d %s" % (n, kind) for n, kind in ((scanner.binary, "binary file(s)"), (scanner.submodules, "submodule(s)")) if n]
-    print("leak-gate: %s, %d term(s), %d hit(s)%s"
-          % (what, len(terms), len(scanner.hits), "; not scanned: " + ", ".join(skipped) if skipped else ""))
+    print("leak-gate: %s, %d term(s), %d hit(s)%s" % (what, len(terms), len(scanner.hits), scanner.skipped()))
     return 1 if scanner.hits else 0
 
 
@@ -131,7 +129,7 @@ def main(argv=None):
     s.add_argument("--repo", default=".", help="a folder of the repo (default: the current folder)")
     w = sub.add_parser("watch", parents=[paths], help="fetch the listed repos and scan each new commit")
     w.add_argument("--since", metavar="DATE",
-                   help="first run of a repo: scan the tree, then only commits after DATE (default: every commit)")
+                   help="first run of a repo: scan the tree, then only commits from DATE on, as YYYY-MM-DD (default: every commit)")
     sub.add_parser("alerts", parents=[paths], help="print the open alerts (exit 1 when there are any)")
     sub.add_parser("ack", parents=[paths], help="acknowledge the open alerts")
     args = ap.parse_args(argv)

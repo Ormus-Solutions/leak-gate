@@ -151,20 +151,35 @@ class Scanner:
         if any(rx.search(line) for rx in self.terms):
             self.hits.append((sha[:12], path, n))
 
+    def skipped(self):
+        """The files that were listed and not scanned, for the last line of a run."""
+        kinds = ["%d %s" % (n, kind) for n, kind in ((self.binary, "binary file(s)"), (self.submodules, "submodule(s)")) if n]
+        return "; not scanned: " + ", ".join(kinds) if kinds else ""
+
     def tree(self, repo, rev):
-        """Every text file at rev (a baseline). Returns how many files were read; a file git cannot give
-        raises ScanError."""
-        sha, files = git(repo, "rev-parse", rev).strip(), 0
+        """Every text file at rev (a baseline). Returns how many files were scanned; self.binary and
+        self.submodules count the ones that were not. A file git cannot give raises ScanError, and so does
+        an empty list of files for a tree that is not the empty tree."""
+        sha, files, listed = git(repo, "rev-parse", rev).strip(), 0, False
         for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", rev).split("\0"):
             m = re.fullmatch(r"[0-7]{6} (\w+) ([0-9a-f]+)\t(.+)", entry, re.S)
             if entry and not m:
                 raise ScanError("a list of files cannot be read")
-            if not entry or m.group(1) != "blob":      # a submodule: a commit id, no text
+            if not entry:
+                continue
+            listed = True
+            if m.group(1) != "blob":        # a submodule: a commit id, no text
+                self.submodules += 1
                 continue
             text, path = _blob(repo, m.group(2), strict=True), m.group(3)
+            if text is None:
+                self.binary += 1
+                continue
             files += 1
-            for n, line in enumerate((text or "").splitlines(), 1):
+            for n, line in enumerate(text.splitlines(), 1):
                 self.test(sha, path, n, line, text)
+        if not listed and git(repo, "rev-parse", rev + "^{tree}") != git(repo, "hash-object", "-t", "tree", "--stdin", stdin=""):
+            raise ScanError("a list of files cannot be read")
         return files
 
     def commits(self, repo, tips, held=()):
@@ -235,7 +250,8 @@ class Scanner:
 
         Both lists come from the top of the work tree, with full paths, and each file is read by the id the
         index holds for it. The staged files are the index entries that differ from the commit HEAD names;
-        each file `git diff --cached` names must be among them, or the run is an error."""
+        each file `git diff --cached` names must be among them, and each file of that commit must be in
+        the index unless `git diff --cached` says it is deleted, or the run is an error."""
         repo, index, head = top(repo), {}, {}
         for entry in git(repo, "ls-files", "-s", "-z", "--full-name").split("\0"):
             m = re.fullmatch(r"([0-7]{6}) ([0-9a-f]+) ([0-3])\t(.+)", entry, re.S)
@@ -252,9 +268,14 @@ class Scanner:
                     raise ScanError("a list of files cannot be read")
                 if m:
                     head[m.group(3)] = (m.group(1), m.group(2))
-        for path in git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT", "--no-relative").split("\0"):
-            if path and (path not in index or index[path] == head.get(path)):
+        diff = git(repo, "diff", "--cached", "--name-status", "-z", "--no-renames", "--no-relative",
+                   "--ignore-submodules=none").split("\0")
+        gone = {path for status, path in zip(diff[::2], diff[1::2]) if status == "D"}
+        for status, path in zip(diff[::2], diff[1::2]):
+            if status != "D" and (path not in index or index[path] == head.get(path)):
                 raise ScanError("a staged file is missing from the index")
+        if set(head) - gone - set(index):
+            raise ScanError("a file of the last commit is missing from the index")
         files = 0
         for path, (mode, blob) in index.items():
             if not every and head.get(path) == (mode, blob):
