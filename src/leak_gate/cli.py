@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, rules, watch
-from .scan import ID, ScanError, Scanner, commit_of, git, shown
+from .scan import ID, ScanError, Scanner, commit_of, git, settle, shown
 
 
 def _home(env, default):
@@ -99,7 +99,8 @@ def scan(args, cfg):
         terms = rules.load_terms(cfg["list"])
         allow = rules.load_allow(cfg["allow"]) if cfg["allow"] else []
         scanner = Scanner(terms, allow)
-        git(args.repo, "rev-parse", "--git-dir")
+        settle(args.repo or ".", args.repo is not None)
+        args.repo = args.repo or "."
         if args.push is not None:
             if len(args.push) > 2:
                 raise ScanError("--push takes a remote name and a URL, no more")
@@ -140,7 +141,7 @@ def main(argv=None):
     mode.add_argument("--all", action="store_true", help="every file in the index (an audit)")
     mode.add_argument("--push", nargs="*", metavar=("REMOTE", "URL"),
                       help="the commits a push sends; reads the pre-push hook's lines on stdin")
-    s.add_argument("--repo", default=".", help="a folder of the repo (default: the current folder)")
+    s.add_argument("--repo", help="a folder of the repo (default: the current folder)")
     w = sub.add_parser("watch", parents=[paths], help="fetch the listed repos and scan each new commit")
     w.add_argument("--since", metavar="DATE",
                    help="first run of a repo: scan the tree, then only commits from DATE on, as YYYY-MM-DD (default: every commit)")

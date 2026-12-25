@@ -120,6 +120,16 @@ The last line of a run says how much it scanned: `1 staged file(s)`, `4 indexed 
 
 **The folder does not matter.** `scan --staged` and `scan --all` find the top of the work tree first (`git rev-parse --show-toplevel`), list the whole index there with full paths, and read each file by the id the index holds for it. A run from a subfolder, or with `--repo` set to one, scans the same files as a run from the top. A bare repo or the `.git` folder has no work tree: exit code 2.
 
+**The environment of git does not pick another repo.** git reads `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and `GIT_COMMON_DIR` before the folder it runs in, and it sets some of them for a hook: `GIT_INDEX_FILE` for a pre-commit hook, and `GIT_DIR` too in a linked work tree (measured with git 2.55.0 for pre-commit, post-commit and pre-push). So `scan` asks git for the repo twice: with its environment, and without the names `git rev-parse --local-env-vars` lists and `GIT_NAMESPACE`. Both answers must be one repo (the same git folder, common folder and object store), and `GIT_INDEX_FILE` must name the index git itself uses for this work tree (`git rev-parse --git-path index` without that name), or one of the two files git writes beside it and names for a hook: `index.lock` for `git commit -a`, `next-index-<number>.lock` for `git commit <file>`. Those two count only when the file exists. Then the scan reads what the environment names, which is the index of the commit being made. In any other case the run scans nothing and ends with exit code 2:
+
+- `--repo` names one repo and the environment another. A hook of one repo that scans a second one has to start it without those names: `env -u GIT_DIR -u GIT_INDEX_FILE leak-gate scan --all --repo <folder>`.
+- The run has no `--repo`, starts in a folder of one repo, and the environment names another (a hook that goes to another repo with `cd`).
+- `GIT_INDEX_FILE` names any other file: one outside the git folder, the index of a linked work tree (`.git/worktrees/<name>/index`) or of a submodule (`.git/modules/<name>/index`), a second index a script made, or a file that does not exist.
+- `--repo` names a folder that is in no repo.
+- The top folder git names for the work tree (`GIT_WORK_TREE`, the setting `core.worktree`) is in another repo.
+
+A run without `--repo` in a folder that is in no repo scans the repo the environment names: a git folder that lies apart from its work tree (`git --git-dir=<git folder> --work-tree=<folder> commit`) starts its hooks that way. `watch` takes the same names out of its own environment before it starts git: its clones are its own, and no repo the environment names is read or written.
+
 **What the remote holds.** `scan --push` takes it from two places, and from nothing else:
 
 - the commit git says the remote has under the pushed ref (the fourth field of the hook's line), when this clone holds that commit;
@@ -137,6 +147,7 @@ The clone's remote-tracking refs (`origin/main`) are never read: they say what a
 - a file `git diff --cached` names as staged that is not among the files to scan;
 - a file of the commit `HEAD` names that is not in the index, while `git diff --cached` does not say it is deleted;
 - an index with a merge conflict;
+- an environment of git that names another repo or index than the folder or `--repo` (see "The environment of git does not pick another repo" above);
 - a first run of `watch` that lists no file at the default branch, while the tree there is not empty;
 - a `--since` value that is not a date as `YYYY-MM-DD`;
 - a `watch` run while another run holds the state folder;
@@ -219,14 +230,14 @@ Other alerts:
 |---|---|---|
 | 0 | no hit | every repo scanned, no new alert |
 | 1 | at least one hit | this run wrote an alert |
-| 2 | cannot scan: no list, no repo, git failed, a diff it cannot read or that lacks a changed file | cannot scan: no list, no repos file, a clone, fetch or scan failed, another run holds the state folder, `--since` is no date |
+| 2 | cannot scan: no list, no repo, git failed, a diff it cannot read or that lacks a changed file, an environment of git that names another repo | cannot scan: no list, no repos file, a clone, fetch or scan failed, another run holds the state folder, `--since` is no date |
 
 ## Limits: what it does not catch
 
 - **Anything you did not list.** It knows only your terms. It is not a key scanner: it has no rules for the shapes of API keys, tokens or private keys. Use [gitleaks](https://github.com/gitleaks/gitleaks) for those, beside this.
 - **File names.** Only file content and commit messages are tested. A term in a path is not a hit. A hit line prints the path as it is, or in double quotes with escapes (`"new\nline.txt"`) when the path holds a control character or a byte that is not UTF-8.
 - **Binary files.** A file with a NUL byte in its first 8000 bytes is skipped. A text file that a git attribute marks as binary (`binary`, `-diff`, a diff driver) is scanned like any other text file.
-- **Author names and e-mails, branch names, tag names and tag messages.** `watch` fetches branches only, so a commit that only a tag reaches is not scanned. A repo with no branch prints `no branches` and counts as scanned.
+- **Author names and e-mails, branch names, tag names and tag messages.** `watch` fetches branches only, so a commit that only a tag reaches is not scanned. A repo with no branch prints `no branches` and counts as scanned. A repo that shows no branch looks the same: with the git setting `transfer.hideRefs` or `uploadpack.hideRefs` set to `refs/heads` in the user's git config, or `uploadpack.hideRefs` in the config of a repo that is listed by a local path, `watch` printed `no branches` and exit code 0 when measured.
 - **A commit message, at commit time.** `scan --staged` reads files. The message is read by `scan --push` and by `watch`.
 - **A merge that `git merge` commits.** git runs no pre-commit hook for it. Its commits are read by `scan --push`. The same holds for the commits `git cherry-pick`, `git revert`, `git rebase` and `git am` make: measured with git 2.55.0, none of them ran the pre-commit hook.
 - **A hook git does not start.** A hook file that is not executable is skipped (git prints a hint), and so are the hooks in `.git/hooks` when `core.hooksPath` names another folder. In both cases the commit went through when measured. When the `leak-gate` command is not on the `PATH` of the hook, the hook fails and git stops the commit.
@@ -258,7 +269,7 @@ Run with Python 3.14.7 and git 2.55.0 on Linux. The lock uses `fcntl`, so Window
 bash scripts/check.sh
 ```
 
-The gate checks that each file parses, runs the tests (108, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The gate checks that each file parses, runs the tests (120, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

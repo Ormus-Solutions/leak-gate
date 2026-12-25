@@ -1,4 +1,5 @@
 """Scan git content against the rules. A hit is (commit, file, line number): never the term."""
+import os
 import re
 import subprocess
 
@@ -37,13 +38,84 @@ def commit_of(repo, rev):
     return r.stdout.decode("ascii", "replace").strip() if r.returncode == 0 else None
 
 
+# The names in the environment by which git is told a repo, a work tree, an index or an object store.
+# git reads them before the folder it runs in, and gives some of them to each hook it starts.
+_NAMED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")
+
+
+def git_names():
+    """Every name in the environment that changes which repo a git command reads: the ones git lists
+    (`git rev-parse --local-env-vars`) and GIT_NAMESPACE, which hides the branches of a local repo."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True)
+    except OSError:
+        raise ScanError("git cannot be run")
+    names = r.stdout.split()
+    if r.returncode != 0 or not set(_NAMED) <= set(names):
+        raise ScanError("git does not list the names of its environment")
+    return names + ["GIT_NAMESPACE"]
+
+
+def _where(repo, env=None):
+    """The repo git finds from a folder: its git folder, its common folder, its object store and its
+    index file, each as a real path. None when git finds no repo there."""
+    r = subprocess.run([b"git", b"-C", _raw(str(repo)), b"rev-parse", b"--path-format=absolute", b"--git-dir",
+                        b"--git-common-dir", b"--git-path", b"objects", b"--git-path", b"index"],
+                       capture_output=True, env=env)
+    if r.returncode != 0:
+        return None
+    paths = r.stdout.split(b"\n")
+    if len(paths) != 5 or paths[4] or not all(paths[:4]):
+        raise ScanError("the folders of the repo cannot be read")
+    return [os.path.realpath(p) for p in paths[:4]]
+
+
+def _own_index(index, own):
+    """Is index the index of this work tree? own is the path git uses for it with GIT_INDEX_FILE taken out
+    of the environment. Beside it git writes two files and names them for a hook: `index.lock` for
+    `git commit -a`, `next-index-<number>.lock` for `git commit <file>`. They count when they exist.
+    Another file of the git folder does not: the index of a linked work tree or of a submodule lies there too."""
+    if index == own:
+        return True
+    name = os.path.basename(index)
+    return (os.path.dirname(index) == os.path.dirname(own) and os.path.isfile(index)
+            and (index == own + b".lock" or re.fullmatch(rb"next-index-[0-9]+\.lock", name) is not None))
+
+
+def settle(repo, named):
+    """Stop a run when the environment of git and the folder do not name one repo. named: --repo was given.
+    The repo git finds with its environment must be the one it finds from the folder alone, and the index
+    must be the one git itself uses for this work tree (see _own_index).
+    A folder that is in no repo leaves the choice to the environment (`git --git-dir=... commit`),
+    unless --repo names that folder."""
+    found = _where(repo)
+    if found is None:
+        raise ScanError("git rev-parse failed")
+    names = git_names()
+    plain = {k: v for k, v in os.environ.items() if k not in names}
+    if len(plain) == len(os.environ):
+        return
+    alone = _where(repo, plain)
+    told = ", ".join(n for n in _NAMED if n in os.environ) or "its settings"
+    if alone is None and named:
+        raise ScanError("--repo names no repo, and the environment of git (%s) names one: nothing scanned" % told)
+    own = _where(repo, {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"})
+    if (alone is not None and alone[:3] != found[:3]) or own is None or not _own_index(found[3], own[3]):
+        raise ScanError("the environment of git (%s) names another repo or index than the folder: nothing scanned; "
+                        "run it without those names" % told)
+
+
 def top(repo):
     """The top folder of the work tree around repo. Every list of files is taken there, so it does not
-    depend on the folder the run was started in or on the folder --repo names."""
+    depend on the folder the run was started in or on the folder --repo names. The top folder must be
+    in the same repo: GIT_WORK_TREE and core.worktree can name a folder of another one."""
     r = _git(repo, "rev-parse", "--show-toplevel")
     path = r.stdout.decode("utf-8", "surrogateescape")
     if r.returncode != 0 or len(path) < 2 or not path.endswith("\n"):
         raise ScanError("no work tree here: the index of a work tree is what --staged and --all scan")
+    if _where(path[:-1]) != _where(repo):
+        raise ScanError("the top folder git names for the work tree (GIT_WORK_TREE, core.worktree) "
+                        "is in another repo: nothing scanned")
     return path[:-1]
 
 
