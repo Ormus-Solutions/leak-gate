@@ -18,8 +18,8 @@ def _raw(text):
 
 
 def git(repo, *args):
-    r = subprocess.run([b"git", b"-C", _raw(str(repo)), b"-c", b"core.quotePath=false"] + [_raw(a) for a in args],
-                       capture_output=True)
+    r = subprocess.run([b"git", b"-C", _raw(str(repo)), b"-c", b"core.quotePath=false", b"-c", b"log.showRoot=true"]
+                       + [_raw(a) for a in args], capture_output=True)
     if r.returncode != 0:
         raise ScanError("git %s failed" % args[0])
     return r.stdout.decode("utf-8", "surrogateescape")
@@ -76,6 +76,38 @@ def _new_path(label):
     return label[2:]
 
 
+# The same pairing of files, and the same order, in the diff and in the list of changed files.
+_PAIRS = ("-M", "-O/dev/null", "--diff-merges=first-parent")
+# The options that fix the form of a diff against the git settings and file attributes the tests name.
+_DIFF = ("show", "--format=", "--no-show-signature", "--patch", "-U0", "--inter-hunk-context=0", "--no-color",
+         "--no-ext-diff", "--no-textconv", "--text", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
+         "--submodule=short") + _PAIRS
+_CHANGED = ("diff-tree", "-r", "--root", "-z", "--raw", "--no-abbrev", "--no-commit-id", "--no-relative") + _PAIRS
+_HEADERS = ("index ", "old mode ", "new mode ", "deleted file mode ", "new file mode ", "similarity index ",
+            "dissimilarity index ", "rename from ", "rename to ", "copy from ", "copy to ", "--- ")
+
+
+def _changed(repo, sha):
+    """One (path, blob) for each section `git show` writes for the commit, in the same order.
+    path is None for a section that removes a file; blob is None there and for a submodule.
+    `git diff-tree -z` quotes no name; diff.relative, diff.orderFile and log.showRoot did not change
+    its list when measured."""
+    out = git(repo, *_CHANGED, sha).split("\0")
+    if out.pop():
+        raise ScanError("a list of changed files cannot be read")
+    found, i = [], 0
+    while i < len(out):
+        m = re.fullmatch(r":([0-7]{6}) ([0-7]{6}) [0-9a-f]+ ([0-9a-f]+) ([A-Z])[0-9]*", out[i])
+        i += 3 if m and m.group(4) in "RC" else 2
+        if not m or i > len(out):
+            raise ScanError("a list of changed files cannot be read")
+        old, new = int(m.group(1), 8) >> 12, int(m.group(2), 8) >> 12       # the kind: file, link, submodule
+        if old and new and old != new:
+            found.append((None, None))      # git writes a change of kind as two sections: one removes, one adds
+        found.append((out[i - 1] if new else None, m.group(3) if new not in (0, 0o16) else None))
+    return found
+
+
 class Scanner:
     def __init__(self, terms, allow=()):
         self.terms, self.allow, self.hits = terms, list(allow), []
@@ -95,49 +127,62 @@ class Scanner:
 
     def commits(self, repo, revargs):
         """Every commit `git rev-list <revargs>` returns: its message and the lines it adds.
-        A diff that cannot be read raises ScanError."""
+        A diff that cannot be read, or that differs from the list of files the commit changes, raises ScanError."""
         shas = git(repo, "rev-list", "--reverse", *revargs).split()
         for sha in shas:
-            for n, line in enumerate(git(repo, "log", "-1", "--format=%B", sha).splitlines(), 1):
+            message = git(repo, "log", "-1", "--format=%B", "--encoding=UTF-8", "--no-show-signature", sha)
+            for n, line in enumerate(message.splitlines(), 1):
                 self.test(sha, MESSAGE, n, line)
-            diff = git(repo, "show", "--format=", "-U0", "--no-color", "--no-ext-diff",
-                       "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short",
-                       "--diff-merges=first-parent", sha)
-            path, n, header, named, texts = None, 0, True, False, {}
-
-            def filetext(p):
-                if p not in texts:
-                    texts[p] = _blob(repo, "%s:%s" % (sha, p)) or ""
-                return texts[p]
-
-            # Every line must be one this loop knows: a part it cannot read is an error, never a clean scan.
-            lines = diff.split("\n")
+            todo, texts = _changed(repo, sha), {}
+            lines = git(repo, *_DIFF, sha).split("\n")
             if lines.pop():
                 raise ScanError("a part of a diff cannot be read")
+
+            def text(blob):
+                """The text of a changed file, or None for a binary one."""
+                if blob not in texts:
+                    texts[blob] = _blob(repo, blob, strict=True)
+                return texts[blob]
+
+            # Every line must be one this loop knows, and every changed file must have its section:
+            # a part it cannot read is an error, never a clean scan.
+            part = path = blob = None       # part: None before the first section, then "header" or "hunk"
+            n, named = 0, False
             for line in lines:
                 if line.startswith("diff --git "):
-                    path, header, named = None, True, False
-                elif header and line.startswith("+++ "):
-                    path, named = _new_path(line[4:]), True
-                elif line.startswith("@@"):
+                    if not todo:
+                        raise ScanError("a part of a diff cannot be read")
+                    (path, blob), part, named = todo.pop(0), "header", False
+                elif part == "header" and line.startswith("+++ "):
+                    if named or _new_path(line[4:]) != path:
+                        raise ScanError("a file name in a diff cannot be read")
+                    named = True
+                elif part and line.startswith("@@"):
                     m = re.match(r"@@ -\S+ \+(\d+)", line)
                     if not m or not named:
                         raise ScanError("a part of a diff cannot be read")
-                    n, header = int(m.group(1)), False
-                elif header:
-                    continue
-                elif line.startswith("+") and path is not None:
-                    for part in line[1:].splitlines() or [""]:      # one line for git can hold a bare CR
-                        self.test(sha, path, n, part, lambda p=path: filetext(p))
+                    n, part = int(m.group(1)), "hunk"
+                elif part == "header":
+                    if not line.startswith(_HEADERS):
+                        raise ScanError("a part of a diff cannot be read")
+                elif part == "hunk" and line.startswith("+") and path is not None:
+                    was = len(self.hits)
+                    for piece in (line[1:].splitlines() or [""]) if blob else ():   # one line for git can hold a bare CR
+                        self.test(sha, path, n, piece, lambda b=blob: text(b) or "")
+                    if len(self.hits) > was and text(blob) is None:
+                        del self.hits[was:]                                         # a binary file is not scanned
                     n += 1
-                elif not line.startswith(("-", "\\")):
+                elif part != "hunk" or not line.startswith(("-", "\\")):
                     raise ScanError("a part of a diff cannot be read")
+            if todo:
+                raise ScanError("a changed file is missing from a diff")
         return len(shas)
 
     def index(self, repo, every=False):
         """The staged text files (added, copied, modified, renamed), each whole, as staged.
         every=True takes each file in the index instead (an audit)."""
-        cmd = ["ls-files", "-z"] if every else ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]
+        cmd = ["ls-files", "-z"] if every else ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR",
+                                                "--no-relative"]
         links = {e.split("\t", 1)[1] for e in git(repo, "ls-files", "-s", "-z").split("\0")
                  if e.startswith("160000 ")}   # submodules: a commit id, no text
         files = [f for f in git(repo, *cmd).split("\0") if f and f not in links]

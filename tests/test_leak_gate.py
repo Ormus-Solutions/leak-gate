@@ -45,6 +45,11 @@ class Case(unittest.TestCase):
         self.seen += r.stdout + r.stderr
         return r.returncode, r.stdout + r.stderr
 
+    def setting(self, key, value):
+        """A line of the user's own git config, read by every git the tool starts."""
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.tmp / "gitconfig")
+        subprocess.run(["git", "config", "--global", key, value], env=self.env, check=True)
+
     def scratch(self, name):
         """A work tree with one clean commit and a bare remote it pushes to."""
         remote, work = self.tmp / (name + ".git"), self.tmp / name
@@ -384,12 +389,17 @@ class Names(Case):
         rc, out = self.push_scan(work, new, old)
         self.assertEqual(rc, 0, out)
 
-    def unreadable(self, diff):
+    X = ":100644 100644 %s %s M\0x\0" % ("1" * 40, "2" * 40)        # git diff-tree -z: x is modified
+
+    def fake(self, diff, raw):
+        def git(repo, *args):
+            return {"rev-list": "0" * 40 + "\n", "show": diff, "diff-tree": raw}.get(args[0], "")
+        return mock.patch.multiple(scan, git=git, _blob=lambda *a, **k: "some text\n")
+
+    def unreadable(self, diff, raw=X):
         """A diff that cannot be read ends as an error, never as a clean scan."""
-        def fake(repo, *args):
-            return "0" * 40 + "\n" if args[0] == "rev-list" else diff if args[0] == "show" else ""
         scanner = scan.Scanner(rules.load_terms(self.cfg / "terms.txt"))
-        with mock.patch.object(scan, "git", fake):
+        with self.fake(diff, raw):
             with self.assertRaises(scan.ScanError):
                 scanner.commits(self.tmp, ["HEAD"])
         self.assertEqual(scanner.hits, [])
@@ -406,16 +416,220 @@ class Names(Case):
         self.unreadable("@@ -0,0 +1 @@\n+fine\n")                              # lines before any section
         self.unreadable(head + "+++ b/x\n@@ -0,0 +1 @@\n+fine")                 # an end in the middle of a line
 
+    def test_a_header_line_git_does_not_write_is_an_error(self):
+        head = "diff --git a/x b/x\nindex 1..2 100644\n"
+        self.unreadable(head + "Binary files a/x and b/x differ\n")            # a file git did not show as text
+        self.unreadable(head + "what is this\n")
+        self.unreadable("what is this\n" + head + "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+fine\n")
+        self.unreadable("-what is this\n" + head + "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+fine\n")
+        self.unreadable(head + "--- a/x\n+++ b/x\n+++ b/x\n@@ -0,0 +1 @@\n+fine\n")   # two names for one section
+
+    def test_a_diff_that_differs_from_the_list_of_changed_files_is_an_error(self):
+        x = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+fine\n"
+        y = x.replace("/x", "/y")
+        self.unreadable("")                                                     # a changed file with no section
+        self.unreadable(x, self.X + self.X.replace("x", "y"))                   # the second file has no section
+        self.unreadable(x + y)                                                  # a section for a file not on the list
+        self.unreadable(y)                                                      # a section under another name
+        self.unreadable(x, self.X.replace(" M", " D").replace("2" * 40, "0" * 40).replace(" 100644 1", " 000000 1"))
+        self.unreadable(x, self.X[:-1])                                         # a list that ends in the middle
+        self.unreadable(x, "what is this\0x\0")                                 # a list in an unknown form
+
     def test_a_readable_diff_is_scanned(self):
-        def fake(repo, *args):
-            return "0" * 40 + "\n" if args[0] == "rev-list" else diff if args[0] == "show" else ""
         diff = ("diff --git a/x b/x\ndeleted file mode 100644\nindex 1..0\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"
                 'diff --git "a/y\\303\\251\\t" "b/y\\303\\251\\t"\nindex 1..2 100644\n--- "a/y\\303\\251\\t"\n'
                 '+++ "b/y\\303\\251\\t"\n@@ -3 +3,2 @@\n-old\n+fine\n+ask %s\n\\ No newline at end of file\n' % WORD)
+        raw = (":100644 000000 %s %s D\0x\0" % ("1" * 40, "0" * 40)) + self.X.replace("x", "y\u00e9\t")
         scanner = scan.Scanner(rules.load_terms(self.cfg / "terms.txt"))
-        with mock.patch.object(scan, "git", fake):
+        with self.fake(diff, raw):
             self.assertEqual(scanner.commits(self.tmp, ["HEAD"]), 1)
         self.assertEqual(scanner.hits, [("0" * 12, "y\u00e9\t", 4)])
+
+
+class Settings(Case):
+    """What the user's git config and the repo's attributes say must not hide a line or a message."""
+    put, commit_all, push_scan = Names.put, Names.commit_all, Names.push_scan
+
+    def first(self, name="one"):
+        work, _ = self.scratch(name)
+        return work, self.git(work, "rev-parse", "HEAD").stdout.strip()
+
+    def hit(self, work, old, path="a.txt", cwd=None):
+        new = self.git(work, "rev-parse", "HEAD").stdout.strip()
+        rc, out = self.gate("scan", "--push", "origin", cwd=cwd or work,
+                            stdin="refs/heads/main %s refs/heads/main %s\n" % (new, old))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("leak-gate: commit %s %s:1: a term on the list\n" % (new[:12], path), out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def watch_hit(self, path="a.txt"):
+        rc, out = self.gate("watch")
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("listed term at %s:1 in commit" % path, self.alerts()[0])
+
+    def test_push_scans_a_text_file_the_repo_marks_as_no_diff_or_binary(self):
+        for n, (rule, path) in enumerate([("*.json -diff", "lock.json"), ("*.svg binary", "a.svg")]):
+            with self.subTest(rule=rule):
+                work, old = self.first("repo%d" % n)
+                (work / ".gitattributes").write_text(rule + "\n")
+                self.git(work, "add", ".gitattributes")
+                self.commit(work, path, "ask %s\n" % WORD, "add a file", push=False)
+                self.hit(work, old, path)
+                work, old = self.first("info%d" % n)
+                (work / ".git" / "info").mkdir(exist_ok=True)
+                (work / ".git" / "info" / "attributes").write_text(rule + "\n")
+                self.commit(work, path, "ask %s\n" % WORD, "add a file", push=False)
+                self.hit(work, old, path)
+
+    def test_push_and_watch_scan_a_text_file_the_user_marks_as_binary(self):
+        (one, _), = self.watched("one")
+        old = self.git(one, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.gate("watch")[0], 0)
+        (self.tmp / "attributes").write_text("*.json -diff\n")
+        self.setting("core.attributesFile", str(self.tmp / "attributes"))
+        self.commit(one, "lock.json", "ask %s\n" % WORD, "add a file", push=False)
+        self.hit(one, old, "lock.json")
+        self.git(one, "push", "-q", "origin", "HEAD")
+        self.watch_hit("lock.json")
+
+    def test_push_and_watch_scan_under_a_diff_driver(self):
+        for n, (key, value) in enumerate([("diff.quiet.textconv", "true"), ("diff.quiet.binary", "true"),
+                                          ("diff.quiet.command", "true")]):
+            with self.subTest(key=key):
+                self.state = self.home / ("state%d" % n)
+                self.env["LEAK_GATE_STATE"] = str(self.state)
+                (one, _), = self.watched("driver%d" % n)
+                old = self.git(one, "rev-parse", "HEAD").stdout.strip()
+                self.assertEqual(self.gate("watch")[0], 0)
+                (self.tmp / "attributes").write_text("*.txt diff=quiet\n")
+                self.setting("core.attributesFile", str(self.tmp / "attributes"))
+                self.setting(key, value)
+                self.commit(one, "a.txt", "ask %s\n" % WORD, "add a file", push=False)
+                self.hit(one, old)
+                self.git(one, "push", "-q", "origin", "HEAD")
+                self.watch_hit()
+                (self.tmp / "gitconfig").unlink()
+
+    def test_a_file_with_a_nul_byte_stays_skipped(self):
+        (one, _), = self.watched("one")
+        old = self.git(one, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.gate("watch")[0], 0)
+        self.put(one, b"a.bin", "ask %s\n\0\n" % WORD)
+        self.assertEqual(self.gate("scan", "--staged", cwd=one)[0], 0)
+        new = self.commit_all(one, "add a binary file", push=False)
+        rc, out = self.push_scan(one, new, old)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 0 hit(s)", out)
+        self.git(one, "push", "-q", "origin", "HEAD")
+        self.assertEqual(self.gate("watch")[0], 0)
+
+    def test_push_and_watch_scan_a_first_commit_when_git_hides_root_diffs(self):
+        self.setting("log.showRoot", "false")
+        remote, work = self.tmp / "one.git", self.tmp / "one"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], env=self.env, check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], env=self.env, check=True)
+        self.git(work, "remote", "add", "origin", str(remote))
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "first commit", push=False)
+        self.hit(work, "0" * 40)
+        (two, _), = self.watched("two")
+        self.assertEqual(self.gate("watch")[0], 0)
+        self.git(two, "checkout", "-q", "--orphan", "fresh")
+        self.commit(two, "a.txt", "ask %s\n" % WORD, "a new root")
+        self.watch_hit()
+
+    def test_push_from_a_subfolder_scans_the_whole_commit_under_diff_relative(self):
+        work, old = self.first()
+        self.setting("diff.relative", "true")
+        (work / "sub").mkdir()
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a file", push=False)
+        self.hit(work, old, cwd=work / "sub")
+
+    def test_staged_from_a_subfolder_scans_every_staged_file_under_diff_relative(self):
+        work, _ = self.first()
+        self.setting("diff.relative", "true")
+        (work / "sub").mkdir()
+        (work / "a.txt").write_text("ask %s\n" % WORD)
+        self.git(work, "add", "a.txt")
+        rc, out = self.gate("scan", "--staged", cwd=work / "sub")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("leak-gate: a.txt:1: a term on the list\n", out)
+        self.assertIn("1 staged file(s), 2 term(s), 1 hit(s)", out)
+
+    def test_push_and_watch_scan_a_message_in_any_output_encoding(self):
+        (one, _), = self.watched("one")
+        old = self.git(one, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self.gate("watch")[0], 0)
+        self.setting("i18n.logOutputEncoding", "UTF-16")
+        self.commit(one, "a.txt", "fine\n", "thanks to %s" % WORD, push=False)
+        self.hit(one, old, "(commit message)")
+        self.git(one, "push", "-q", "origin", "HEAD")
+        self.watch_hit("(commit message)")
+
+    def test_push_scans_a_signed_commit_when_git_is_set_to_show_signatures(self):
+        work, old = self.first()
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "thanks to %s" % WORD, push=False)
+        head, body = self.git(work, "cat-file", "commit", "HEAD").stdout.split("\n\n", 1)
+        signed = head + "\ngpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\n" + body
+        new = subprocess.run(["git", "-C", str(work), "hash-object", "-t", "commit", "-w", "--stdin"], env=self.env,
+                             input=signed, capture_output=True, text=True, check=True).stdout.strip()
+        self.git(work, "reset", "-q", "--hard", new)
+        self.setting("log.showSignature", "true")
+        rc, out = self.push_scan(work, new, old)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("%s (commit message):1: a term on the list" % new[:12], out)
+        self.assertIn("%s a.txt:1: a term on the list" % new[:12], out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 2 hit(s)", out)
+
+    def test_push_scans_two_near_changes_under_any_context_setting(self):
+        work, _ = self.first()
+        old = self.commit(work, "a.txt", "1\n2\n3\n4\n5\n", "add a file", push=False)
+        self.setting("diff.interHunkContext", "5")
+        self.setting("diff.context", "7")
+        (self.tmp / "order").write_text("z*\n")
+        self.setting("diff.orderFile", str(self.tmp / "order"))
+        self.setting("diff.renames", "copies")
+        self.setting("diff.mnemonicPrefix", "true")
+        self.setting("diff.external", "true")
+        self.setting("color.ui", "always")
+        new = self.commit(work, "a.txt", "one\n2\n3\n4\nask %s\n" % WORD, "change a file", push=False)
+        rc, out = self.push_scan(work, new, old)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("a.txt:5: a term on the list", out)
+
+    def test_every_kind_of_change_is_read(self):
+        work, old = self.first()
+        (work / "keep.txt").write_text("ask %s\nmore\n" % WORD)
+        (work / "mode.sh").write_text("fine\n")
+        (work / "gone.txt").write_text("fine\n")
+        (work / "kind").write_text("fine\n")
+        (work / "sub").mkdir()
+        self.git(work, "add", "-A")
+        self.git(work, "update-index", "--add", "--cacheinfo", "160000,%s,module" % old)
+        base = self.commit_all(work, "set up", push=False)
+        self.git(work, "mv", "keep.txt", "moved.txt")                   # a rename with no change: no added line
+        self.git(work, "update-index", "--chmod=+x", "mode.sh")         # a mode alone
+        self.git(work, "rm", "-q", "gone.txt")                          # a removed file
+        (work / "kind").unlink()
+        os.symlink("moved.txt", str(work / "kind"))                     # a file that becomes a link
+        (work / "empty.txt").write_text("")                             # a new empty file
+        (work / "sub" / "new.txt").write_text("fine\nhost %s\n" % HOST)
+        self.git(work, "add", "-A")
+        self.git(work, "update-index", "--add", "--cacheinfo", "160000,%s,module" % base)
+        new = self.commit_all(work, "every kind of change", push=False)
+        rc, out = self.push_scan(work, new, base)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sub/new.txt:2: a term on the list", out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+        self.git(work, "checkout", "-q", "-b", "topic", base)
+        self.commit(work, "topic.txt", "ask %s\n" % WORD, "topic work", push=False)
+        self.git(work, "checkout", "-q", "main")
+        self.git(work, "merge", "-q", "--no-ff", "-m", "merge topic", "topic")
+        merge = self.git(work, "rev-parse", "HEAD").stdout.strip()
+        rc, out = self.gate("scan", "--push", "origin", cwd=work,
+                            stdin="refs/heads/main %s refs/heads/main %s\n" % (merge, new))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("2 commit(s) to push, 2 term(s), 2 hit(s)", out)      # the topic commit, and the merge
 
 
 class Watching(Case):
