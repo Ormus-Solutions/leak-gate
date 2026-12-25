@@ -144,7 +144,7 @@ def main(argv=None):
     s.add_argument("--repo", help="a folder of the repo (default: the current folder)")
     w = sub.add_parser("watch", parents=[paths], help="fetch the listed repos and scan each new commit")
     w.add_argument("--since", metavar="DATE",
-                   help="first run of a repo: scan the tree, then only commits from DATE on, as YYYY-MM-DD (default: every commit)")
+                   help="first run of a repo: scan the tree, then every commit except the first commit of the default branch that is older than DATE (YYYY-MM-DD) and the commits it reaches (default: every commit)")
     sub.add_parser("alerts", parents=[paths], help="print the open alerts (exit 1 when there are any)")
     sub.add_parser("ack", parents=[paths], help="acknowledge the open alerts")
     args = ap.parse_args(argv)

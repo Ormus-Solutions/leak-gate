@@ -211,7 +211,7 @@ The repos file has one repo per line: a URL, or a name and a URL. The name defau
 
 1. Takes a lock on the state folder. A run that starts while another one holds it scans nothing, says so (`another run holds the state folder: nothing scanned`) and exits 2.
 2. Loads the list. A list that is missing, unreadable, empty or holds a regex that does not compile writes a `blind` alert and exits 2. This alert is written again on every run until the list is back.
-3. For each repo: clones it bare on the first run, then fetches every branch from the URL the repos file gives for that name. A URL that changes in the file is followed on the next run.
+3. For each repo: clones it bare on the first run, then fetches every branch from the URL the repos file gives for that name, as git resolves it (see Limits for a `url.<base>.insteadOf` rule). A URL that changes in the file is followed on the next run.
 4. First run of a repo: scans every text file at the default branch, then every commit of every branch. `--since DATE` limits the commits. DATE is a day as `YYYY-MM-DD`; any other value (`yesterday`, `2026/12/01`, an empty value) stops the run with exit code 2 before anything is scanned. The cut is the first commit that `git rev-list` lists from the default branch with a commit date before the first second of that day, local time. That commit and every commit it reaches are not scanned one by one; every other commit of every branch is, and so are the files at the default branch. A day later than the last commit skips every commit of the default branch: then only the files are scanned. `--since` counts on the first run of a repo only.
 5. Later runs: scans each commit that is reachable from a branch now and was not reachable from a branch at the last run. For each commit: the message, and the lines it adds (for a merge, against its first parent).
 6. Writes one alert per hit: repo, `file:line`, commit. Then it records the branch tips, so those commits are not scanned again.
@@ -248,6 +248,7 @@ Other alerts:
 - **Commits a shallow clone does not hold.** `scan --push` reads the commits the clone has; the oldest one is read as a first commit, each file whole.
 - **Text outside git.** Issues, pull request text, release notes and wikis are not read.
 - **A hook that does not run.** `git commit --no-verify` and `git push --no-verify` skip the hooks, and a hook lives in one clone. `watch` is the second line for that, and it reports after the commit is public: it alerts, it cannot take the commit back.
+- **A fetch that git sends elsewhere.** `watch` fetches as git does. With a `url.<base>.insteadOf` rule in a config git reads, the fetch goes to the other URL, and a commit is scanned on the first run after that place holds it. While a mirror is behind, a commit that the URL of the repos file already holds gives no hit yet.
 - **A repo that never clones.** A failed first clone shows in the run's output and exit code 2 on every run, with no line in the alert file.
 - **A default branch that changes.** The default branch is read once, at the first clone. The rewrite alert follows that branch only; a force-push to another branch raises no alert (its new commits are still scanned).
 
