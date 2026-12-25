@@ -193,7 +193,7 @@ Other alerts:
 
 More things to know:
 
-- `scan --staged` tests the whole staged file, not only the changed lines. A file that already holds a term blocks every later commit of it until the term goes or an allow rule covers it.
+- `scan --staged` tests the whole staged file, not only the changed lines. A file that already holds a term blocks every later commit of it until the term goes or an allow rule covers it. A file whose kind changes (a symbolic link that becomes a regular file, or the reverse) is a staged file like any other; a symbolic link is tested as one line, its target path.
 - A plain term matches between any two characters that are not a letter, digit or underscore. The term `acme` matches in `acme-corp` and `acme.example.org`, not in `acmeworks`.
 - `scan --push` and `watch` read each commit with their own diff options. These git settings were tested and do not change what is scanned: `diff.relative`, `diff.noprefix`, `diff.mnemonicPrefix`, `diff.context`, `diff.interHunkContext`, `diff.orderFile`, `diff.renames`, `diff.external`, `diff.submodule`, `color.ui`, `log.showRoot`, `log.showSignature`, `i18n.logOutputEncoding`, `core.attributesFile`, and a diff driver with `textconv`, `binary` or `command`. `scan --staged` was tested with `diff.relative`.
 - Each diff is checked against the list of files git says the commit changes (`git diff-tree -z`). A changed file with no section, a section under another name, or a line the reader does not know ends as exit code 2, never as 0 hits.
@@ -208,7 +208,7 @@ Run with Python 3.14.7 and git 2.55.0 on Linux. The lock uses `fcntl`, so Window
 bash scripts/check.sh
 ```
 
-The gate checks that each file parses, runs the tests (61, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The gate checks that each file parses, runs the tests (62, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

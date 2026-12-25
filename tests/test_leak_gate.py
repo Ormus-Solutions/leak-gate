@@ -629,6 +629,24 @@ class Settings(Case):
                 self.assertIn("leak-gate: b.txt:1: a term on the list\n", out)
                 self.assertIn(total, out)
 
+    def test_staged_scans_a_file_whose_kind_changes(self):
+        work, _ = self.first()
+        os.symlink("README.md", work / "link")
+        (work / "plain").write_text("fine\n")
+        self.git(work, "add", "-A")
+        self.commit_all(work, "set up", push=False)
+        (work / "link").unlink()
+        (work / "link").write_text("ask %s\n" % WORD)          # a link becomes a file
+        (work / "plain").unlink()
+        os.symlink("%s.txt" % WORD, work / "plain")             # a file becomes a link: its target is the content
+        self.git(work, "add", "-A")
+        self.assertEqual(self.git(work, "diff", "--cached", "--name-status").stdout, "T\tlink\nT\tplain\n")
+        rc, out = self.gate("scan", "--staged", cwd=work)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("leak-gate: link:1: a term on the list\n", out)
+        self.assertIn("leak-gate: plain:1: a term on the list\n", out)
+        self.assertIn("2 staged file(s), 2 term(s), 2 hit(s)", out)
+
     def test_every_kind_of_change_is_read(self):
         work, old = self.first()
         (work / "keep.txt").write_text("ask %s\nmore\n" % WORD)

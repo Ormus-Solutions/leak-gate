@@ -184,9 +184,10 @@ class Scanner:
         return len(shas)
 
     def index(self, repo, every=False):
-        """The staged text files (added, copied, modified, renamed), each whole, as staged.
+        """The staged text files (added, copied, modified, renamed, or of a changed kind), each whole, as staged.
+        A link is scanned as the text of its target.
         every=True takes each file in the index instead (an audit)."""
-        cmd = ["ls-files", "-z"] if every else ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR",
+        cmd = ["ls-files", "-z"] if every else ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT",
                                                 "--no-relative"]
         links = {e.split("\t", 1)[1] for e in git(repo, "ls-files", "-s", "-z").split("\0")
                  if e.startswith("160000 ")}   # submodules: a commit id, no text
