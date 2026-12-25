@@ -4,7 +4,19 @@
 
 - A term, an allow rule or a line of a scanned file that shows in any output: a printed line, the alert file, `status.json`, an error message.
 - A failure that ends as a clean result: exit code 0 when the list or the content could not be read.
-- A commit or a staged file that the README says is scanned and is not. The cases the tool does not cover are listed under "Limits" in the [README](README.md); those are not reports.
+- A commit or a file that is in the "Scanned" list below and is not scanned, while the run prints 0 hits and exits 0. The cases the tool does not cover are listed under "Limits" in the [README](README.md); those are not reports.
+
+## What is scanned
+
+The [README](README.md) has the detail under "What each mode scans".
+
+- `scan --staged`: each file in the index that differs from the commit `HEAD` names, whole, from any folder of the work tree. Not the commit message.
+- `scan --all`: each file in the index, whole, from any folder of the work tree. Not the history.
+- `scan --push`: for each ref on the hook's stdin, each commit the ref reaches, except the commits the remote holds: the one git names on that line, and the ones the remote names when asked. Never the clone's remote-tracking refs. Not a tag message.
+- `watch`: each commit of each branch, once, fetched from the URL in the repos file; on the first run also each file at the default branch. Not a commit that only a tag reaches, and not an old commit against a term added later.
+- No mode scans a binary file (a NUL byte in its first 8000 bytes) or the content of a submodule. `scan --staged` and `scan --all` count both on their last line.
+
+A run that cannot tell what to scan must end with exit code 2.
 
 ## How to report
 
