@@ -1495,6 +1495,49 @@ class Reach(Case):
             self.assertEqual(rc, 2, out)
             self.assertIn("GIT_INDEX_FILE) names another repo or index", out)
 
+    def not_its_index(self, work, index):
+        """A run under GIT_INDEX_FILE that names another file than the index of this work tree: exit 2,
+        from the folder and with --repo. Without the name, the staged word is a hit."""
+        for mode in ("--all", "--staged"):
+            self.assertEqual(self.gate("scan", mode, cwd=work)[0], 1)
+            for args, cwd in (([], work), (["--repo", str(work)], self.tmp)):
+                with self.subTest(mode=mode, index=Path(index).name, args=len(args)), \
+                        self.under(GIT_INDEX_FILE=str(index)):
+                    rc, out = self.gate("scan", mode, *args, cwd=cwd)
+                    self.assertEqual(rc, 2, out)
+                    self.assertNotIn(" hit(s)", out)
+                    self.assertIn("GIT_INDEX_FILE) names another repo or index", out)
+
+    def test_the_index_of_a_linked_work_tree_is_not_the_index_of_the_main_one(self):
+        _, other = self.two()
+        self.git(other, "worktree", "add", "-q", "-b", "topic", str(self.tmp / "tree"))
+        self.not_its_index(other, other / ".git" / "worktrees" / "tree" / "index")
+
+    def test_the_index_of_a_submodule_is_not_the_index_of_the_repo_around_it(self):
+        _, other = self.two()
+        _, lib_remote = self.scratch("lib")
+        self.git(other, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib_remote), "sub")
+        self.not_its_index(other, other / ".git" / "modules" / "sub" / "index")
+
+    def test_a_second_index_in_the_git_folder_is_not_scanned_for_the_first(self):
+        _, other = self.two()
+        second = other / ".git" / "second"
+        with self.under(GIT_INDEX_FILE=str(second)):
+            self.git(other, "read-tree", "HEAD")                       # a clean index, as a script would make one
+        self.assertTrue(second.is_file())
+        self.not_its_index(other, second)
+        for own in (other / ".git" / "index", Path(".git") / "index"):  # the name git gives a hook: scanned
+            with self.subTest(own=str(own)), self.under(GIT_INDEX_FILE=str(own)):
+                rc, out = self.gate("scan", "--all", cwd=other)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("2 indexed file(s), 2 term(s), 1 hit(s)", out)
+
+    def test_an_index_file_that_does_not_exist_is_not_an_empty_index(self):
+        _, other = self.two()
+        for name in ("nope", "index.lock", "next-index-123.lock"):     # the last two: git names them for a hook
+            self.assertFalse((other / ".git" / name).exists())         # and has written them by then
+            self.not_its_index(other, other / ".git" / name)
+
     def test_a_work_tree_setting_that_points_into_another_repo_exits_2(self):
         mine, other = self.two()
         for mode in ("--all", "--staged"):

@@ -70,10 +70,22 @@ def _where(repo, env=None):
     return [os.path.realpath(p) for p in paths[:4]]
 
 
+def _own_index(index, own):
+    """Is index the index of this work tree? own is the path git uses for it with GIT_INDEX_FILE taken out
+    of the environment. Beside it git writes two files and names them for a hook: `index.lock` for
+    `git commit -a`, `next-index-<number>.lock` for `git commit <file>`. They count when they exist.
+    Another file of the git folder does not: the index of a linked work tree or of a submodule lies there too."""
+    if index == own:
+        return True
+    name = os.path.basename(index)
+    return (os.path.dirname(index) == os.path.dirname(own) and os.path.isfile(index)
+            and (index == own + b".lock" or re.fullmatch(rb"next-index-[0-9]+\.lock", name) is not None))
+
+
 def settle(repo, named):
     """Stop a run when the environment of git and the folder do not name one repo. named: --repo was given.
     The repo git finds with its environment must be the one it finds from the folder alone, and the index
-    must be a file of that repo's git folder (git names `index.lock` there for `git commit -a`).
+    must be the one git itself uses for this work tree (see _own_index).
     A folder that is in no repo leaves the choice to the environment (`git --git-dir=... commit`),
     unless --repo names that folder."""
     found = _where(repo)
@@ -87,8 +99,8 @@ def settle(repo, named):
     told = ", ".join(n for n in _NAMED if n in os.environ) or "its settings"
     if alone is None and named:
         raise ScanError("--repo names no repo, and the environment of git (%s) names one: nothing scanned" % told)
-    index_in = os.path.commonpath([found[0], found[3]]) == found[0]
-    if (alone is not None and alone[:3] != found[:3]) or not index_in:
+    own = _where(repo, {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"})
+    if (alone is not None and alone[:3] != found[:3]) or own is None or not _own_index(found[3], own[3]):
         raise ScanError("the environment of git (%s) names another repo or index than the folder: nothing scanned; "
                         "run it without those names" % told)
 

@@ -120,11 +120,11 @@ The last line of a run says how much it scanned: `1 staged file(s)`, `4 indexed 
 
 **The folder does not matter.** `scan --staged` and `scan --all` find the top of the work tree first (`git rev-parse --show-toplevel`), list the whole index there with full paths, and read each file by the id the index holds for it. A run from a subfolder, or with `--repo` set to one, scans the same files as a run from the top. A bare repo or the `.git` folder has no work tree: exit code 2.
 
-**The environment of git does not pick another repo.** git reads `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and `GIT_COMMON_DIR` before the folder it runs in, and it sets some of them for a hook: `GIT_INDEX_FILE` for a pre-commit hook, and `GIT_DIR` too in a linked work tree (measured with git 2.55.0 for pre-commit, post-commit and pre-push). So `scan` asks git for the repo twice: with its environment, and without the names `git rev-parse --local-env-vars` lists and `GIT_NAMESPACE`. Both answers must be one repo (the same git folder, common folder and object store), and the index must be a file inside that repo's git folder, as it is in a hook (`index`, and `index.lock` for `git commit -a`). Then the scan reads what the environment names, which is the index of the commit being made. In any other case the run scans nothing and ends with exit code 2:
+**The environment of git does not pick another repo.** git reads `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and `GIT_COMMON_DIR` before the folder it runs in, and it sets some of them for a hook: `GIT_INDEX_FILE` for a pre-commit hook, and `GIT_DIR` too in a linked work tree (measured with git 2.55.0 for pre-commit, post-commit and pre-push). So `scan` asks git for the repo twice: with its environment, and without the names `git rev-parse --local-env-vars` lists and `GIT_NAMESPACE`. Both answers must be one repo (the same git folder, common folder and object store), and `GIT_INDEX_FILE` must name the index git itself uses for this work tree (`git rev-parse --git-path index` without that name), or one of the two files git writes beside it and names for a hook: `index.lock` for `git commit -a`, `next-index-<number>.lock` for `git commit <file>`. Those two count only when the file exists. Then the scan reads what the environment names, which is the index of the commit being made. In any other case the run scans nothing and ends with exit code 2:
 
 - `--repo` names one repo and the environment another. A hook of one repo that scans a second one has to start it without those names: `env -u GIT_DIR -u GIT_INDEX_FILE leak-gate scan --all --repo <folder>`.
 - The run has no `--repo`, starts in a folder of one repo, and the environment names another (a hook that goes to another repo with `cd`).
-- `GIT_INDEX_FILE` names a file outside the git folder of the repo.
+- `GIT_INDEX_FILE` names any other file: one outside the git folder, the index of a linked work tree (`.git/worktrees/<name>/index`) or of a submodule (`.git/modules/<name>/index`), a second index a script made, or a file that does not exist.
 - `--repo` names a folder that is in no repo.
 - The top folder git names for the work tree (`GIT_WORK_TREE`, the setting `core.worktree`) is in another repo.
 
@@ -267,7 +267,7 @@ Run with Python 3.14.7 and git 2.55.0 on Linux. The lock uses `fcntl`, so Window
 bash scripts/check.sh
 ```
 
-The gate checks that each file parses, runs the tests (111, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The gate checks that each file parses, runs the tests (115, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
