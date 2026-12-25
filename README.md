@@ -178,23 +178,27 @@ Other alerts:
 |---|---|---|
 | 0 | no hit | every repo scanned, no new alert |
 | 1 | at least one hit | this run wrote an alert |
-| 2 | cannot scan: no list, no repo, git failed | cannot scan: no list, no repos file, a clone, fetch or scan failed |
+| 2 | cannot scan: no list, no repo, git failed, a diff it cannot read or that lacks a changed file | cannot scan: no list, no repos file, a clone, fetch or scan failed |
 
 ## Limits: what it does not catch
 
 - **Anything you did not list.** It knows only your terms. It is not a key scanner: it has no rules for the shapes of API keys, tokens or private keys. Use [gitleaks](https://github.com/gitleaks/gitleaks) for those, beside this.
-- **File names.** Only file content and commit messages are tested. A term in a path is not a hit, and a hit line prints the path as it is.
-- **Binary files.** A file with a NUL byte in its first 8000 bytes is skipped.
+- **File names.** Only file content and commit messages are tested. A term in a path is not a hit. A hit line prints the path as it is, or in double quotes with escapes (`"new\nline.txt"`) when the path holds a control character or a byte that is not UTF-8.
+- **Binary files.** A file with a NUL byte in its first 8000 bytes is skipped. A text file that a git attribute marks as binary (`binary`, `-diff`, a diff driver) is scanned like any other text file.
 - **Author names and e-mails, branch names, tag names and tag messages.** `watch` fetches branches only, so a commit that only a tag reaches is not scanned.
 - **Text outside git.** Issues, pull request text, release notes and wikis are not read.
 - **A hook that does not run.** `git commit --no-verify` and `git push --no-verify` skip the hooks, and a hook lives in one clone. `watch` is the second line for that, and it reports after the commit is public: it alerts, it cannot take the commit back.
 - **A repo that never clones.** A failed first clone shows in the run's output and exit code 2 on every run, with no line in the alert file.
 - **A default branch that changes.** The default branch is read once, at the first clone. The rewrite alert follows that branch only; a force-push to another branch raises no alert (its new commits are still scanned).
 
-Two more things to know:
+More things to know:
 
-- `scan --staged` tests the whole staged file, not only the changed lines. A file that already holds a term blocks every later commit of it until the term goes or an allow rule covers it.
+- `scan --staged` tests the whole staged file, not only the changed lines. A file that already holds a term blocks every later commit of it until the term goes or an allow rule covers it. A file whose kind changes (a symbolic link that becomes a regular file, or the reverse) is a staged file like any other; a symbolic link is tested as one line, its target path.
 - A plain term matches between any two characters that are not a letter, digit or underscore. The term `acme` matches in `acme-corp` and `acme.example.org`, not in `acmeworks`.
+- `scan --push` and `watch` read each commit with their own diff options. These git settings were tested and do not change what is scanned: `diff.relative`, `diff.noprefix`, `diff.mnemonicPrefix`, `diff.context`, `diff.interHunkContext`, `diff.orderFile`, `diff.renames`, `diff.external`, `diff.submodule`, `color.ui`, `log.showRoot`, `log.showSignature`, `i18n.logOutputEncoding`, `core.attributesFile`, and a diff driver with `textconv`, `binary` or `command`. `scan --staged` was tested with `diff.relative`.
+- Each diff is checked against the list of files git says the commit changes (`git diff-tree -z`). A changed file with no section, a section under another name, or a line the reader does not know ends as exit code 2, never as 0 hits.
+- Every mode reads the objects as they are (`git --no-replace-objects`). A replace ref (`git replace`) stays in the clone and a commit or a push carries the real object, so it does not change what is scanned.
+- A file that is renamed with no change adds no line: git's rename detection is on (`-M`). When git does not pair the two names, the whole new file counts as added.
 
 Run with Python 3.14.7 and git 2.55.0 on Linux. The lock uses `fcntl`, so Windows is not supported; macOS was not tested.
 
@@ -204,7 +208,7 @@ Run with Python 3.14.7 and git 2.55.0 on Linux. The lock uses `fcntl`, so Window
 bash scripts/check.sh
 ```
 
-The gate checks that each file parses, runs the tests (37, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The gate checks that each file parses, runs the tests (62, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
