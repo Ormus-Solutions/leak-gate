@@ -95,6 +95,7 @@ class Watch:
             clone.parent.mkdir(parents=True, exist_ok=True)
             if not _ok(self.state, "clone", "-q", "--bare", url, str(clone)):
                 return "clone failed", False
+            git(clone, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
             git(clone, "config", "gc.auto", "0")   # keep objects of deleted branches so old tips stay resolvable
         # From the URL of the repos file, not the one the clone was made from: the file may name a new place.
         if not _ok(clone, "fetch", "-q", "--prune", "--end-of-options", url, "+refs/heads/*:refs/remotes/origin/*"):
