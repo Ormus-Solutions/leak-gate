@@ -1,0 +1,4 @@
+#!/bin/sh
+# .git/hooks/pre-push: stop a push when a commit it sends adds a listed term.
+# git gives the remote name as $1 and the refs on stdin.
+exec leak-gate scan --push "$1"

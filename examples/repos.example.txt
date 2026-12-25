@@ -1,0 +1,4 @@
+# The repos `leak-gate watch` fetches: one per line, a URL or `NAME URL`.
+# Default place: ~/.config/leak-gate/repos.txt
+https://github.com/your-org/your-repo.git
+site https://github.com/your-org/your-website.git

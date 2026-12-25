@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leak-gate"
+version = "0.1.0"
+description = "Alert when a term from your private list lands in a commit. The list never leaves the machine."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+leak-gate = "leak_gate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,8 @@
+# One term per line. This file holds invented terms: write your own list, and keep it
+# out of every repo. Default place: ~/.config/leak-gate/terms.txt
+
+# A plain line is a whole word, in any case: it matches "ask Frobnicorp", not "frobnicorpish".
+frobnicorp
+
+# A line with a regex character ( \ | * + ? [ ] ( ) { } ^ $ ) is a regex.
+db-\d+\.qzx\.invalid

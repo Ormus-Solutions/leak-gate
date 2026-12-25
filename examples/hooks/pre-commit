@@ -1,0 +1,3 @@
+#!/bin/sh
+# .git/hooks/pre-commit: stop a commit when a staged file holds a listed term.
+exec leak-gate scan --staged

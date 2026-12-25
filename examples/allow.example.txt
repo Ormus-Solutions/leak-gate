@@ -1,0 +1,9 @@
+# Reviewed public contexts, removed from a line before the terms are tested.
+# Default place: ~/.config/leak-gate/allow.txt (used when it exists).
+
+# A plain line is a regex that is removed from every scanned line.
+https://frobnicorp\.example\.org
+
+# A conditional rule: fields are separated by a TAB. This one removes the word only in
+# files under docs/ and only on a line that says "credit".
+strip=frobnicorp	path=^docs/	line=credit
