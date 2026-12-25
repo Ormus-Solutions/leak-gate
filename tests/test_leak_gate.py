@@ -1,4 +1,5 @@
 """Tests on an invented term list and scratch repos. Nothing here is a real name or host."""
+import contextlib
 import os
 import shutil
 import subprocess
@@ -596,6 +597,37 @@ class Settings(Case):
         rc, out = self.push_scan(work, new, old)
         self.assertEqual(rc, 1, out)
         self.assertIn("a.txt:5: a term on the list", out)
+
+    @contextlib.contextmanager
+    def replaced(self, work, obj, by):
+        self.git(work, "replace", obj, by)
+        try:
+            yield
+        finally:
+            self.git(work, "replace", "-d", obj)
+
+    def test_push_and_staged_scan_the_real_objects_under_git_replace(self):
+        """A replace ref stays in the clone: a commit and a push carry the real blob and the real commit."""
+        work, old = self.first()
+        self.put(work, b"a.txt", "ask %s\n" % WORD)
+        new = self.commit_all(work, "add a", push=False)
+        (self.tmp / "clean.txt").write_text("nothing here\n")
+        clean = self.git(work, "hash-object", "-w", str(self.tmp / "clean.txt")).stdout.strip()
+        blob = self.git(work, "rev-parse", "HEAD:a.txt").stdout.strip()
+        with self.subTest("a replaced blob in a commit"), self.replaced(work, blob, clean):
+            self.hit(work, old)
+        empty = self.git(work, "commit-tree", old + "^{tree}", "-p", old, "-m", "add a").stdout.strip()
+        with self.subTest("a replaced commit"), self.replaced(work, new, empty):
+            self.hit(work, old)
+        self.put(work, b"b.txt", "tell %s\n" % WORD)
+        blob = self.git(work, "rev-parse", ":b.txt").stdout.strip()
+        for mode, total in (("--staged", "1 staged file(s), 2 term(s), 1 hit(s)"),
+                            ("--all", "3 indexed file(s), 2 term(s), 2 hit(s)")):
+            with self.subTest("a replaced blob in the index", mode=mode), self.replaced(work, blob, clean):
+                rc, out = self.gate("scan", mode, cwd=work)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("leak-gate: b.txt:1: a term on the list\n", out)
+                self.assertIn(total, out)
 
     def test_every_kind_of_change_is_read(self):
         work, old = self.first()

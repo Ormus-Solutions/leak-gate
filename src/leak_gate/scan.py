@@ -17,9 +17,14 @@ def _raw(text):
     return text.encode("utf-8", "surrogateescape")
 
 
+def _git(repo, *args):
+    """git on the objects as they are: a replace ref (git replace) stays in the clone, a push sends the real object."""
+    return subprocess.run([b"git", b"--no-replace-objects", b"-C", _raw(str(repo))] + [_raw(a) for a in args],
+                          capture_output=True)
+
+
 def git(repo, *args):
-    r = subprocess.run([b"git", b"-C", _raw(str(repo)), b"-c", b"core.quotePath=false", b"-c", b"log.showRoot=true"]
-                       + [_raw(a) for a in args], capture_output=True)
+    r = _git(repo, "-c", "core.quotePath=false", "-c", "log.showRoot=true", *args)
     if r.returncode != 0:
         raise ScanError("git %s failed" % args[0])
     return r.stdout.decode("utf-8", "surrogateescape")
@@ -27,7 +32,7 @@ def git(repo, *args):
 
 def _blob(repo, spec, strict=False):
     """The text of a blob, or None when it is binary or (unless strict) git cannot show it."""
-    r = subprocess.run([b"git", b"-C", _raw(str(repo)), b"show", _raw(spec)], capture_output=True)
+    r = _git(repo, "show", spec)
     if r.returncode != 0 and strict:
         raise ScanError("git show failed")
     if r.returncode != 0 or b"\0" in r.stdout[:8000]:
