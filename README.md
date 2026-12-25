@@ -27,6 +27,15 @@ $EDITOR ~/.config/leak-gate/repos.txt
 
 [`examples/`](examples) has one of each file, with invented terms.
 
+Some systems ship `python3` with no `pip` module, or refuse an install outside a virtual environment. There, install into one and call the tool by its path:
+
+```console
+$ python3 -m venv ~/.venvs/leak-gate
+$ ~/.venvs/leak-gate/bin/python3 -m pip install git+https://github.com/Ormus-Solutions/leak-gate
+$ ~/.venvs/leak-gate/bin/leak-gate --version
+leak-gate 0.1.0
+```
+
 ## Example
 
 Two scratch repos, each with a bare remote, and the two invented terms of [`examples/terms.example.txt`](examples/terms.example.txt). This is the output of a run in an empty home folder.
@@ -108,7 +117,7 @@ Every 15 minutes, with the output kept in a log:
 
 `command -v leak-gate` prints the full path. Cron's `PATH` is short, so the full path is the safe form. The state folder exists after the first run by hand. The examples above were run by hand; the cron line itself was not run under cron for this README.
 
-`watch` sends nothing. An alert is a line in the `ALERT` file of the state folder, the exit code of that run, and `"alert_open": true` in `status.json`. Point your own notifier at one of those.
+`watch` sends nothing. An alert is a line in the `ALERT` file of the state folder, the exit code of that run, and `"alert_open": true` in `status.json`. Point your own notifier at one of those. Only `watch` writes `status.json`: after `leak-gate ack` it still says `true` until the next run.
 
 ## How it works
 
@@ -171,7 +180,7 @@ Other alerts:
 | 1 | at least one hit | this run wrote an alert |
 | 2 | cannot scan: no list, no repo, git failed | cannot scan: no list, no repos file, a clone, fetch or scan failed |
 
-## What it does not catch
+## Limits: what it does not catch
 
 - **Anything you did not list.** It knows only your terms. It is not a key scanner: it has no rules for the shapes of API keys, tokens or private keys. Use [gitleaks](https://github.com/gitleaks/gitleaks) for those, beside this.
 - **File names.** Only file content and commit messages are tested. A term in a path is not a hit, and a hit line prints the path as it is.
