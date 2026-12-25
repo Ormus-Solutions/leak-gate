@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from . import rules
-from .scan import ID, ScanError, Scanner, commit_of, git, shown
+from .scan import ID, ScanError, Scanner, commit_of, git, git_names, shown
 
 FETCH_FAILS = 4          # alert when this many fetches in a row failed
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -158,7 +158,15 @@ class Watch:
 
 def run(list_path, allow_path, repos_path, state, since=None, say=print):
     """One run. Exit code: 0 clean, 1 this run raised an alert, 2 something could not be scanned.
-    since is a date as YYYY-MM-DD."""
+    since is a date as YYYY-MM-DD.
+    The clones are the tool's own: a name in the environment by which git is told another repo, index
+    or object store (a hook of git sets some) is taken out for this process and the git it starts."""
+    try:
+        for name in git_names():
+            os.environ.pop(name, None)
+    except ScanError as e:
+        say("leak-gate: %s: nothing scanned" % e)
+        return 2
     state = Path(state).resolve()
     held = lock(state)
     if held is None:
