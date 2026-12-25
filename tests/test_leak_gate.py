@@ -938,6 +938,108 @@ class Reach(Case):
         self.assertIn("2 commit(s) to push", out)
         self.assertEqual(self.push(work, new)[0], 0)                   # the remote that holds the commit
 
+    def places(self, work, *names):
+        """A bare repo `p.git` in a folder of each name, so a rule of git can turn one into the other.
+        origin is the first one."""
+        made = []
+        for name in names:
+            (self.tmp / name).mkdir()
+            made.append(self.tmp / name / "p.git")
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(made[-1])], env=self.env, check=True)
+        self.git(work, "remote", "set-url", "origin", str(made[0]))
+        self.git(work, "push", "-q", "origin", "main")
+        return made
+
+    def kept_out(self, work, place, old, hook=True):
+        """The push through the example hook stops with the hit, and the place it goes to keeps its commit.
+        So do the hook's line by hand and the older hook line, which gives the name alone."""
+        new = self.tip(work)
+        if hook:
+            self.hooks(work)
+            r = self.git(work, "push", "origin", "main", ok=False)
+            self.seen += r.stdout + r.stderr
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", r.stdout + r.stderr)
+            self.assertEqual(self.tip(place, "main"), old)
+        for more in ((), (str(place),)):
+            rc, out = self.push(work, new, old, "refs/heads/main", *more)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("the remote cannot be asked", out)
+            self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+            rc, out = self.push(work, new, "0" * 40, "refs/heads/topic", *more)   # a new ref: nothing is known there
+            self.assertEqual(rc, 1, out)
+            self.assertIn("2 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_scans_when_git_fetches_from_a_mirror(self):
+        work, _ = self.scratch("one")
+        old = self.tip(work)
+        real, mirror = self.places(work, "real", "mirror")
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        self.git(work, "push", "-q", str(mirror), "main")              # the mirror holds it, the real place does not
+        self.setting("url.%s/.insteadOf" % mirror.parent, "%s/" % real.parent)
+        self.setting("url.%s/.pushInsteadOf" % real.parent, "%s/" % real.parent)
+        self.kept_out(work, real, old)
+
+    def test_push_scans_when_two_linesof_git_follow_each_other(self):
+        work, _ = self.scratch("one")
+        old = self.tip(work)
+        first, real, mirror = self.places(work, "first", "real", "mirror")
+        self.git(work, "push", "-q", str(real), "main")
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        self.git(work, "push", "-q", str(mirror), "main")
+        self.setting("url.%s/.insteadOf" % real.parent, "%s/" % first.parent)     # origin: first becomes real
+        self.setting("url.%s/.insteadOf" % mirror.parent, "%s/" % real.parent)    # a second look: real becomes mirror
+        self.kept_out(work, real, old)
+
+    def test_push_scans_when_the_rule_is_in_the_config_of_the_repo(self):
+        work, _ = self.scratch("one")
+        old = self.tip(work)
+        real, mirror = self.places(work, "real", "mirror")
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        self.git(work, "push", "-q", str(mirror), "main")
+        lines = ("url.%s/.insteadOf" % mirror.parent, "%s/" % real.parent,
+                  "url.%s/.pushInsteadOf" % real.parent, "%s/" % real.parent)
+        for i in (0, 2):
+            self.git(work, "config", lines[i], lines[i + 1])
+        self.kept_out(work, real, old)
+        for i in (0, 2):                                               # the same rules in a file the config includes
+            self.git(work, "config", "--unset", lines[i])
+            self.git(work, "config", "--file", str(self.tmp / "more"), lines[i], lines[i + 1])
+        self.git(work, "config", "include.path", str(self.tmp / "more"))
+        self.kept_out(work, real, old, hook=False)
+
+    def test_push_to_a_url_that_git_turns_into_another_for_a_push(self):
+        work, _ = self.scratch("one")
+        old = self.tip(work)
+        real, mirror = self.places(work, "real", "mirror")
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        self.git(work, "push", "-q", str(mirror), "main")
+        self.setting("url.%s/.pushInsteadOf" % real.parent, "%s/" % mirror.parent)   # `git push <mirror>` goes to real
+        self.hooks(work)
+        (work / ".git" / "hooks" / "pre-push").write_text('#!/bin/sh\nexec leak-gate scan --push "$1"\n')   # the older line
+        r = self.git(work, "push", str(mirror), "main", ok=False)
+        self.seen += r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the remote cannot be asked", r.stdout + r.stderr)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", r.stdout + r.stderr)
+        self.assertEqual(self.tip(real, "main"), old)
+        rc, out = self.gate("scan", "--push", str(mirror), cwd=work,
+                            stdin="refs/heads/topic %s refs/heads/topic %s\n" % (new, "0" * 40))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("2 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_asks_the_remote_under_a_rule_that_leaves_its_url_alone(self):
+        work, _ = self.scratch("one")
+        real, = self.places(work, "real")
+        new = self.commit(work, "a.txt", "fine\n", "add a")            # the real place holds it
+        self.setting("url.%s/.insteadOf" % real.parent, "%s/" % (self.tmp / "short"))
+        self.git(work, "remote", "set-url", "origin", str(self.tmp / "short" / "p.git"))
+        for more in ((), (str(real),)):                                # git turns short into real once, and no further
+            rc, out = self.push(work, new, "0" * 40, "refs/heads/topic", *more)
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("cannot be asked", out)
+            self.assertIn("0 commit(s) to push", out)
+
     def test_push_over_a_commit_this_clone_lacks_scans_the_new_commits(self):
         work, remote = self.scratch("one")
         other = self.tmp / "other"
