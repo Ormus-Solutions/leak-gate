@@ -5,6 +5,7 @@ import subprocess
 from . import rules
 
 MESSAGE = "(commit message)"
+ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")      # a full object id
 STAGED = "(staged)"
 
 
@@ -17,17 +18,44 @@ def _raw(text):
     return text.encode("utf-8", "surrogateescape")
 
 
-def _git(repo, *args):
+def _git(repo, *args, stdin=None):
     """git on the objects as they are: a replace ref (git replace) stays in the clone, a push sends the real object."""
     return subprocess.run([b"git", b"--no-replace-objects", b"-C", _raw(str(repo))] + [_raw(a) for a in args],
-                          capture_output=True)
+                          capture_output=True, input=None if stdin is None else _raw(stdin))
 
 
-def git(repo, *args):
-    r = _git(repo, "-c", "core.quotePath=false", "-c", "log.showRoot=true", *args)
+def git(repo, *args, stdin=None):
+    r = _git(repo, "-c", "core.quotePath=false", "-c", "log.showRoot=true", *args, stdin=stdin)
     if r.returncode != 0:
         raise ScanError("git %s failed" % args[0])
     return r.stdout.decode("utf-8", "surrogateescape")
+
+
+def commit_of(repo, rev):
+    """The id of the commit rev names (a tag is followed to its commit), or None when it names none here."""
+    r = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^{commit}")
+    return r.stdout.decode("ascii", "replace").strip() if r.returncode == 0 else None
+
+
+def top(repo):
+    """The top folder of the work tree around repo. Every list of files is taken there, so it does not
+    depend on the folder the run was started in or on the folder --repo names."""
+    r = _git(repo, "rev-parse", "--show-toplevel")
+    path = r.stdout.decode("utf-8", "surrogateescape")
+    if r.returncode != 0 or len(path) < 2 or not path.endswith("\n"):
+        raise ScanError("no work tree here: the index of a work tree is what --staged and --all scan")
+    return path[:-1]
+
+
+def _reaches(repo, held, tip):
+    """Does one of the held commits reach tip? Asked with `git merge-base`, not with the `git rev-list`
+    that made the list of commits to scan."""
+    held = list(held)
+    for i in range(0, len(held), 500):
+        r = _git(repo, "merge-base", tip, *held[i:i + 500])
+        if r.returncode == 0 and r.stdout.decode("ascii", "replace").strip() == tip:
+            return True
+    return False
 
 
 def _blob(repo, spec, strict=False):
@@ -116,6 +144,7 @@ def _changed(repo, sha):
 class Scanner:
     def __init__(self, terms, allow=()):
         self.terms, self.allow, self.hits = terms, list(allow), []
+        self.binary = self.submodules = 0       # files of the index that were not scanned
 
     def test(self, sha, path, n, line, filetext=None):
         line = rules.apply_allow(self.allow, line, path, filetext)
@@ -123,17 +152,32 @@ class Scanner:
             self.hits.append((sha[:12], path, n))
 
     def tree(self, repo, rev):
-        """Every text file at rev (a baseline)."""
-        sha = git(repo, "rev-parse", rev).strip()
-        for path in git(repo, "ls-tree", "-r", "-z", "--name-only", rev).split("\0"):
-            text = _blob(repo, "%s:%s" % (rev, path)) if path else None
+        """Every text file at rev (a baseline). Returns how many files were read; a file git cannot give
+        raises ScanError."""
+        sha, files = git(repo, "rev-parse", rev).strip(), 0
+        for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", rev).split("\0"):
+            m = re.fullmatch(r"[0-7]{6} (\w+) ([0-9a-f]+)\t(.+)", entry, re.S)
+            if entry and not m:
+                raise ScanError("a list of files cannot be read")
+            if not entry or m.group(1) != "blob":      # a submodule: a commit id, no text
+                continue
+            text, path = _blob(repo, m.group(2), strict=True), m.group(3)
+            files += 1
             for n, line in enumerate((text or "").splitlines(), 1):
                 self.test(sha, path, n, line, text)
+        return files
 
-    def commits(self, repo, revargs):
-        """Every commit `git rev-list <revargs>` returns: its message and the lines it adds.
-        A diff that cannot be read, or that differs from the list of files the commit changes, raises ScanError."""
-        shas = git(repo, "rev-list", "--reverse", *revargs).split()
+    def commits(self, repo, tips, held=()):
+        """Every commit that one of the tips reaches and none of the held commits reaches: its message and
+        the lines it adds. tips and held are full commit ids. Returns how many commits were scanned.
+        A diff that cannot be read, or that differs from the list of files the commit changes, raises ScanError.
+        So does a tip that is not on the list of commits and that no held commit reaches."""
+        held = set(held)
+        shas = git(repo, "rev-list", "--reverse", "--stdin",
+                   stdin="".join("%s\n" % t for t in tips) + "".join("^%s\n" % h for h in held)).split()
+        for tip in set(tips) - set(shas) - held:
+            if not _reaches(repo, held, tip):
+                raise ScanError("a commit to scan was not scanned")
         for sha in shas:
             message = git(repo, "log", "-1", "--format=%B", "--encoding=UTF-8", "--no-show-signature", sha)
             for n, line in enumerate(message.splitlines(), 1):
@@ -186,14 +230,43 @@ class Scanner:
     def index(self, repo, every=False):
         """The staged text files (added, copied, modified, renamed, or of a changed kind), each whole, as staged.
         A link is scanned as the text of its target.
-        every=True takes each file in the index instead (an audit)."""
-        cmd = ["ls-files", "-z"] if every else ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT",
-                                                "--no-relative"]
-        links = {e.split("\t", 1)[1] for e in git(repo, "ls-files", "-s", "-z").split("\0")
-                 if e.startswith("160000 ")}   # submodules: a commit id, no text
-        files = [f for f in git(repo, *cmd).split("\0") if f and f not in links]
-        for path in files:
-            text = _blob(repo, ":0:" + path, strict=True)
-            for n, line in enumerate((text or "").splitlines(), 1):
+        every=True takes each file in the index instead (an audit).
+        Returns how many files were scanned; self.binary and self.submodules count the ones that were not.
+
+        Both lists come from the top of the work tree, with full paths, and each file is read by the id the
+        index holds for it. The staged files are the index entries that differ from the commit HEAD names;
+        each file `git diff --cached` names must be among them, or the run is an error."""
+        repo, index, head = top(repo), {}, {}
+        for entry in git(repo, "ls-files", "-s", "-z", "--full-name").split("\0"):
+            m = re.fullmatch(r"([0-7]{6}) ([0-9a-f]+) ([0-3])\t(.+)", entry, re.S)
+            if entry and not m:
+                raise ScanError("the index cannot be read")
+            if m and m.group(3) != "0":
+                raise ScanError("the index holds a file with a merge conflict: settle it first")
+            if m:
+                index[m.group(4)] = (m.group(1), m.group(2))
+        if commit_of(repo, "HEAD"):
+            for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD").split("\0"):
+                m = re.fullmatch(r"([0-7]{6}) \w+ ([0-9a-f]+)\t(.+)", entry, re.S)
+                if entry and not m:
+                    raise ScanError("a list of files cannot be read")
+                if m:
+                    head[m.group(3)] = (m.group(1), m.group(2))
+        for path in git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT", "--no-relative").split("\0"):
+            if path and (path not in index or index[path] == head.get(path)):
+                raise ScanError("a staged file is missing from the index")
+        files = 0
+        for path, (mode, blob) in index.items():
+            if not every and head.get(path) == (mode, blob):
+                continue
+            if mode == "160000":            # a submodule: a commit id, no text
+                self.submodules += 1
+                continue
+            text = _blob(repo, blob, strict=True)
+            if text is None:
+                self.binary += 1
+                continue
+            files += 1
+            for n, line in enumerate(text.splitlines(), 1):
                 self.test(STAGED, path, n, line, text)
-        return len(files)
+        return files

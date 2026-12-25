@@ -1,6 +1,6 @@
 """leak-gate: alert when a term from your private list lands in a commit.
 
-  leak-gate scan [--staged | --all | --push [REMOTE]] [--repo DIR]
+  leak-gate scan [--staged | --all | --push [REMOTE [URL]]] [--repo DIR]
   leak-gate watch [--since DATE]
   leak-gate alerts
   leak-gate ack
@@ -9,11 +9,12 @@ Exit codes: 0 clean, 1 hits, 2 cannot scan.
 """
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 from . import __version__, rules, watch
-from .scan import ScanError, Scanner, git, shown
+from .scan import ID, ScanError, Scanner, commit_of, git, shown
 
 
 def _home(env, default):
@@ -34,42 +35,80 @@ def settings(args):
     }
 
 
-def push_revs(repo, remote, lines):
-    """The rev-list arguments for what a push sends, from the lines git gives a pre-push hook."""
-    revs = []
+def remote_holds(repo, remote, url):
+    """The commits of this clone that the place a push goes to holds now, asked of that place itself
+    (`git ls-remote`). None when it cannot be asked. The clone's remote-tracking refs are never read:
+    they say what a remote held at the last fetch, perhaps under another URL."""
+    if not url and remote:
+        r = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "--push", "--all", remote],
+                           capture_output=True, text=True)
+        urls = r.stdout.splitlines() if r.returncode == 0 else [remote]   # no such name: git was given a URL
+        url = urls[0] if len(urls) == 1 else None
+    if not url:
+        return None
+    r = subprocess.run(["git", "-C", str(repo), "ls-remote", "--", url], capture_output=True, text=True,
+                       env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    if r.returncode != 0:
+        return None
+    ids = {line.split("\t")[0] for line in r.stdout.splitlines() if line}
+    if not all(ID.fullmatch(i) for i in ids):
+        return None
+    known = git(repo, "cat-file", "--batch-check=%(objecttype) %(objectname)", stdin="".join("%s\n" % i for i in ids))
+    return [line.split()[1] for line in known.splitlines() if line.startswith("commit ")]
+
+
+def push_revs(repo, lines):
+    """What a push sends, from the lines git gives a pre-push hook on stdin, one per ref:
+    `<local ref> <local id> <remote ref> <remote id>`. Returns (tips, held): the commit each sent ref
+    names, and the commits git says the remote has under those refs, when this clone holds them."""
+    tips, held = [], []
     for line in lines:
         parts = line.split()
-        if len(parts) != 4:
+        if not parts:
             continue
-        local, there = parts[1], parts[3]
-        if set(local) == {"0"}:            # a branch is deleted: nothing leaves
+        if len(parts) != 4 or not ID.fullmatch(parts[1]) or not ID.fullmatch(parts[3]):
+            raise ScanError("a line of the push cannot be read")
+        if set(parts[1]) == {"0"}:         # a ref is deleted: nothing leaves
             continue
-        revs.append(local)
-        if set(there) != {"0"} and watch._is_commit(repo, there):
-            revs.append("^" + there)
-    if not revs:
-        return []
-    return revs + (["--not", "--remotes=" + remote] if remote else [])
+        tip, there = commit_of(repo, parts[1]), commit_of(repo, parts[3])
+        if not tip:
+            raise ScanError("a ref of the push does not point at a commit: it cannot be scanned")
+        tips.append(tip)
+        if there:                          # all zeros (a new ref) and a commit this clone lacks name none
+            held.append(there)
+    return tips, held
 
 
 def scan(args, cfg):
+    notes = []
     try:
         terms = rules.load_terms(cfg["list"])
         allow = rules.load_allow(cfg["allow"]) if cfg["allow"] else []
         scanner = Scanner(terms, allow)
         git(args.repo, "rev-parse", "--git-dir")
         if args.push is not None:
-            revs = push_revs(args.repo, args.push, sys.stdin.read().splitlines())
-            what = "%d commit(s) to push" % (scanner.commits(args.repo, revs) if revs else 0)
+            if len(args.push) > 2:
+                raise ScanError("--push takes a remote name and a URL, no more")
+            tips, held = push_revs(args.repo, sys.stdin.read().splitlines())
+            there = remote_holds(args.repo, *(args.push + ["", ""])[:2]) if tips else []
+            if there is None:
+                notes.append("the remote cannot be asked what it holds: each commit it is not known to hold is scanned")
+            if not tips:
+                notes.append("no ref is sent: nothing to scan")
+            what = "%d commit(s) to push" % (scanner.commits(args.repo, tips, held + (there or [])) if tips else 0)
         else:
             what = "%d %s file(s)" % (scanner.index(args.repo, args.all), "indexed" if args.all else "staged")
     except (rules.ListError, ScanError) as e:
         print("leak-gate: %s" % e)
         return 2
+    for note in notes:
+        print("leak-gate: %s" % note)
     for sha, path, n in scanner.hits:
         where = "" if args.push is None else "commit %s " % sha
         print("leak-gate: %s%s:%s: a term on the list" % (where, shown(path), n))
-    print("leak-gate: %s, %d term(s), %d hit(s)" % (what, len(terms), len(scanner.hits)))
+    skipped = ["%d %s" % (n, kind) for n, kind in ((scanner.binary, "binary file(s)"), (scanner.submodules, "submodule(s)")) if n]
+    print("leak-gate: %s, %d term(s), %d hit(s)%s"
+          % (what, len(terms), len(scanner.hits), "; not scanned: " + ", ".join(skipped) if skipped else ""))
     return 1 if scanner.hits else 0
 
 
@@ -87,9 +126,9 @@ def main(argv=None):
     mode = s.add_mutually_exclusive_group()
     mode.add_argument("--staged", action="store_true", help="the staged files, each whole (the default)")
     mode.add_argument("--all", action="store_true", help="every file in the index (an audit)")
-    mode.add_argument("--push", nargs="?", const="", metavar="REMOTE",
+    mode.add_argument("--push", nargs="*", metavar=("REMOTE", "URL"),
                       help="the commits a push sends; reads the pre-push hook's lines on stdin")
-    s.add_argument("--repo", default=".", help="the work tree (default: the current folder)")
+    s.add_argument("--repo", default=".", help="a folder of the repo (default: the current folder)")
     w = sub.add_parser("watch", parents=[paths], help="fetch the listed repos and scan each new commit")
     w.add_argument("--since", metavar="DATE",
                    help="first run of a repo: scan the tree, then only commits after DATE (default: every commit)")

@@ -1,5 +1,6 @@
 """Tests on an invented term list and scratch repos. Nothing here is a real name or host."""
 import contextlib
+import io
 import os
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from leak_gate import rules, scan  # noqa: E402
+from leak_gate import cli, rules, scan, watch  # noqa: E402
 
 WORD = "frobnicorp"                      # a whole-word term
 HOST = "db-07.qzx.invalid"               # matches the regex term below
@@ -393,7 +394,7 @@ class Names(Case):
     X = ":100644 100644 %s %s M\0x\0" % ("1" * 40, "2" * 40)        # git diff-tree -z: x is modified
 
     def fake(self, diff, raw):
-        def git(repo, *args):
+        def git(repo, *args, **kw):
             return {"rev-list": "0" * 40 + "\n", "show": diff, "diff-tree": raw}.get(args[0], "")
         return mock.patch.multiple(scan, git=git, _blob=lambda *a, **k: "some text\n")
 
@@ -402,7 +403,7 @@ class Names(Case):
         scanner = scan.Scanner(rules.load_terms(self.cfg / "terms.txt"))
         with self.fake(diff, raw):
             with self.assertRaises(scan.ScanError):
-                scanner.commits(self.tmp, ["HEAD"])
+                scanner.commits(self.tmp, ["0" * 40])
         self.assertEqual(scanner.hits, [])
 
     def test_a_diff_section_that_cannot_be_read_is_an_error(self):
@@ -443,7 +444,7 @@ class Names(Case):
         raw = (":100644 000000 %s %s D\0x\0" % ("1" * 40, "0" * 40)) + self.X.replace("x", "y\u00e9\t")
         scanner = scan.Scanner(rules.load_terms(self.cfg / "terms.txt"))
         with self.fake(diff, raw):
-            self.assertEqual(scanner.commits(self.tmp, ["HEAD"]), 1)
+            self.assertEqual(scanner.commits(self.tmp, ["0" * 40]), 1)
         self.assertEqual(scanner.hits, [("0" * 12, "y\u00e9\t", 4)])
 
 
@@ -687,8 +688,8 @@ class Watching(Case):
         self.watched("one", "two")
         rc, out = self.gate("watch")
         self.assertEqual(rc, 0, out)
-        self.assertIn("one: ok, 0 hit(s), main", out)
-        self.assertIn("two: ok, 0 hit(s), main", out)
+        self.assertIn("one: ok, 1 file(s), 1 commit(s), 0 hit(s), main", out)
+        self.assertIn("two: ok, 1 file(s), 1 commit(s), 0 hit(s), main", out)
         self.assertEqual(self.alerts(), [])
         self.assertEqual(self.gate("alerts")[0], 0)
 
@@ -839,6 +840,403 @@ class Watching(Case):
         self.assertIn("site: ok", out)
         self.assertTrue((other / "clones" / "site").is_dir())
         self.assertFalse(self.state.exists())
+
+
+class Reach(Case):
+    """What decides the content a run looks at: the folder it is started in, the refs of a push, the state
+    of a watch. Each case is scanned, or the run ends with exit code 2. It never ends as a clean scan."""
+
+    def tip(self, repo, rev="HEAD"):
+        return self.git(repo, "rev-parse", rev).stdout.strip()
+
+    def push(self, work, local, there="0" * 40, ref="refs/heads/main", *more, cwd=None):
+        return self.gate("scan", "--push", "origin", *more, cwd=cwd or work,
+                         stdin="%s %s %s %s\n" % (ref, local, ref, there))
+
+    def hooks(self, work):
+        """The two example hooks as they are, with a leak-gate command on the PATH."""
+        bin_ = self.tmp / "bin"
+        bin_.mkdir(exist_ok=True)
+        (bin_ / "leak-gate").write_text('#!/bin/sh\nexec "%s" -m leak_gate "$@"\n' % sys.executable)
+        (bin_ / "leak-gate").chmod(0o755)
+        self.env["PATH"] = "%s%s%s" % (bin_, os.pathsep, os.environ["PATH"])
+        to = work / ".git" / "hooks"
+        to.mkdir(exist_ok=True)
+        for name in ("pre-commit", "pre-push"):
+            shutil.copy(ROOT / "examples" / "hooks" / name, to / name)
+            (to / name).chmod(0o755)
+
+    def bare(self, name):
+        remote = self.tmp / (name + ".git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], env=self.env, check=True)
+        return remote
+
+    def inside(self, *args, stdin=""):
+        """One run in this process, so a test can change what git answers."""
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch("sys.stdin", io.StringIO(stdin)), \
+                contextlib.redirect_stdout(out):
+            rc = cli.main(list(args))
+        self.seen += out.getvalue()
+        return rc, out.getvalue()
+
+    @staticmethod
+    def blind(command):
+        """git answers nothing to one command."""
+        real = scan.git
+
+        def git(repo, *args, **kw):
+            return "" if args[0] == command else real(repo, *args, **kw)
+        return mock.patch.object(scan, "git", git)
+
+    # --- a push
+
+    def test_pre_push_hook_scans_after_the_remote_moves(self):
+        work, _ = self.scratch("one")
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a")        # the old place holds it
+        self.hooks(work)
+        new = self.bare("moved")
+        self.git(work, "remote", "set-url", "origin", str(new))
+        r = self.git(work, "push", "origin", "main", ok=False)
+        self.seen += r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("2 commit(s) to push, 2 term(s), 1 hit(s)", r.stdout + r.stderr)
+        self.assertEqual(self.git(new, "for-each-ref").stdout, "")
+
+    def test_push_does_not_trust_the_remote_tracking_refs(self):
+        work, _ = self.scratch("one")
+        old = self.tip(work)
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        self.git(work, "update-ref", "refs/remotes/origin/main", new)   # the clone says the remote has it
+        rc, out = self.push(work, new, old)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+        rc, out = self.push(work, new, ref="refs/heads/topic")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_of_a_new_ref_scans_every_commit_when_the_remote_cannot_be_asked(self):
+        work, _ = self.scratch("one")
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a")
+        self.git(work, "remote", "set-url", "origin", str(self.tmp / "nowhere.git"))
+        rc, out = self.push(work, new)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the remote cannot be asked", out)
+        self.assertIn("2 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_asks_the_place_the_push_goes_to(self):
+        work, _ = self.scratch("one")
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a")
+        there = self.bare("moved")
+        self.git(work, "config", "remote.origin.pushurl", str(there))  # fetch from one place, push to another
+        rc, out = self.push(work, new)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("2 commit(s) to push", out)
+        self.git(work, "config", "--unset", "remote.origin.pushurl")
+        rc, out = self.push(work, new, "0" * 40, "refs/heads/main", str(there))   # the URL git gives the hook
+        self.assertEqual(rc, 1, out)
+        self.assertIn("2 commit(s) to push", out)
+        self.assertEqual(self.push(work, new)[0], 0)                   # the remote that holds the commit
+
+    def test_push_over_a_commit_this_clone_lacks_scans_the_new_commits(self):
+        work, remote = self.scratch("one")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(remote), str(other)], env=self.env, check=True)
+        theirs = self.commit(other, "b.txt", "fine\n", "their work")
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        rc, out = self.push(work, new, theirs)                         # a forced push: theirs is not fetched
+        self.assertEqual(rc, 1, out)                                   # so no commit is known to be there
+        self.assertIn("2 commit(s) to push, 2 term(s), 1 hit(s)", out)
+        self.git(other, "push", "-q", "origin", "HEAD~1:refs/heads/kept")
+        rc, out = self.push(work, new, theirs)                         # the remote names a commit this clone holds
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_of_a_rewritten_branch_scans_the_new_commits(self):
+        work, _ = self.scratch("one")
+        old = self.commit(work, "a.txt", "fine\n", "add a")
+        (work / "a.txt").write_text("ask %s\n" % WORD)
+        self.git(work, "commit", "-q", "-a", "--amend", "-m", "add a")
+        rc, out = self.push(work, self.tip(work), old)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_of_a_merge_scans_the_commits_of_the_merged_branch(self):
+        work, _ = self.scratch("one")
+        old = self.tip(work)
+        self.git(work, "checkout", "-q", "-b", "side")
+        side = self.commit(work, "s.txt", "ask %s\n" % WORD, "side work", push=False)
+        self.git(work, "checkout", "-q", "main")
+        self.commit(work, "m.txt", "fine\n", "main work", push=False)
+        self.git(work, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+        rc, out = self.push(work, self.tip(work), old)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("commit %s s.txt:1:" % side[:12], out)
+        self.assertIn("3 commit(s) to push", out)
+
+    def test_push_of_a_tag_scans_the_commits_it_reaches(self):
+        work, _ = self.scratch("one")
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        self.git(work, "tag", "light")
+        self.git(work, "tag", "-a", "-m", "a release", "noted")
+        for tag in ("light", "noted"):
+            with self.subTest(tag=tag):
+                rc, out = self.push(work, self.tip(work, tag), ref="refs/tags/" + tag)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_of_a_ref_that_is_no_commit_exits_2(self):
+        work, _ = self.scratch("one")
+        (work / "a.txt").write_text("ask %s\n" % WORD)
+        blob = self.git(work, "hash-object", "-w", "a.txt").stdout.strip()
+        self.git(work, "tag", "file", blob)
+        rc, out = self.push(work, blob, ref="refs/tags/file")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("does not point at a commit", out)
+
+    def test_push_that_deletes_a_ref_or_sends_none_says_so(self):
+        work, _ = self.scratch("one")
+        for lines in ("(delete) %s refs/heads/main %s\n" % ("0" * 40, self.tip(work)), ""):
+            with self.subTest(lines=lines):
+                rc, out = self.gate("scan", "--push", "origin", cwd=work, stdin=lines)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("no ref is sent", out)
+                self.assertIn("0 commit(s) to push", out)
+
+    def test_push_line_that_cannot_be_read_exits_2(self):
+        work, _ = self.scratch("one")
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        for lines in ("refs/heads/main %s refs/heads/main\n" % new, "what is this\n",
+                      "refs/heads/main main refs/heads/main %s\n" % ("0" * 40),
+                      "refs/heads/main %s refs/heads/main %s extra\n" % (new, "0" * 40)):
+            with self.subTest(lines=lines):
+                rc, out = self.gate("scan", "--push", "origin", cwd=work, stdin=lines)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("a line of the push cannot be read", out)
+
+    def test_push_from_a_detached_head(self):
+        work, _ = self.scratch("one")
+        self.git(work, "checkout", "-q", "--detach")
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        rc, out = self.gate("scan", "--push", "origin", cwd=work,
+                            stdin="HEAD %s refs/heads/topic %s\n" % (new, "0" * 40))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_from_a_shallow_clone_scans_what_the_clone_holds(self):
+        work, remote = self.scratch("one")
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a")
+        self.commit(work, "b.txt", "fine\n", "add b")
+        shallow = self.tmp / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "file://%s" % remote, str(shallow)],
+                       env=self.env, check=True)
+        self.git(shallow, "remote", "set-url", "origin", str(self.bare("moved")))
+        rc, out = self.push(shallow, self.tip(shallow))
+        self.assertEqual(rc, 1, out)                # the one commit it holds is read as a first commit
+        self.assertIn("a.txt:1: a term on the list", out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_from_a_bare_repo(self):
+        work, remote = self.scratch("one")
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a")
+        rc, out = self.gate("scan", "--push", cwd=remote, stdin="refs/heads/main %s refs/heads/main %s\n" % (new, "0" * 40))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("2 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_push_that_scans_no_commit_where_one_is_sent_exits_2(self):
+        work, _ = self.scratch("one")
+        old = self.tip(work)
+        new = self.commit(work, "a.txt", "ask %s\n" % WORD, "add a", push=False)
+        line = "refs/heads/main %s refs/heads/main %s\n" % (new, old)
+        with self.blind("rev-list"):
+            rc, out = self.inside("scan", "--push", "origin", "--repo", str(work), stdin=line)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("a commit to scan was not scanned", out)
+        rc, out = self.inside("scan", "--push", "origin", "--repo", str(work), stdin=line)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 commit(s) to push", out)
+
+    # --- the index
+
+    def test_all_from_a_subfolder_scans_the_whole_index(self):
+        work, _ = self.scratch("one")
+        self.commit(work, "sub/README.md", "ask %s\n" % WORD, "add sub", push=False)
+        self.commit(work, "top.txt", "host %s\n" % HOST, "add top", push=False)
+        self.commit(work, "sub/only.txt", "fine\n", "add only", push=False)
+        for args, cwd in ((["--all"], work / "sub"), (["--all", "--repo", "sub"], work),
+                          (["--all", "--repo", str(work / "sub")], self.tmp), (["--all"], work)):
+            with self.subTest(args=args, cwd=cwd):
+                rc, out = self.gate("scan", *args, cwd=cwd)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("leak-gate: sub/README.md:1: a term on the list\n", out)
+                self.assertIn("leak-gate: top.txt:1: a term on the list\n", out)
+                self.assertIn("4 indexed file(s), 2 term(s), 2 hit(s)", out)
+
+    def test_staged_with_repo_set_to_a_subfolder(self):
+        work, _ = self.scratch("one")
+        (work / "sub").mkdir()
+        (work / "top.txt").write_text("ask %s\n" % WORD)
+        self.git(work, "add", "top.txt")
+        for args, cwd in ((["--repo", "sub"], work), (["--repo", str(work / "sub")], self.tmp), ([], work / "sub")):
+            with self.subTest(args=args):
+                rc, out = self.gate("scan", "--staged", *args, cwd=cwd)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("leak-gate: top.txt:1: a term on the list\n", out)
+                self.assertIn("1 staged file(s), 2 term(s), 1 hit(s)", out)
+
+    def test_pre_commit_hook_scans_what_commit_stages_itself(self):
+        work, _ = self.scratch("one")
+        self.commit(work, "sub/b.txt", "fine\n", "add b", push=False)
+        self.hooks(work)
+        before = self.tip(work)
+        (work / "README.md").write_text("ask %s\n" % WORD)
+        for args, cwd in ((["-a"], work), (["README.md"], work), (["-a"], work / "sub"), (["../README.md"], work / "sub")):
+            with self.subTest(args=args, cwd=cwd):
+                r = self.git(cwd, "commit", "-q", "-m", "change it", *args, ok=False)
+                self.seen += r.stdout + r.stderr
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("README.md:1: a term on the list", r.stdout + r.stderr)
+                self.assertEqual(self.tip(work), before)
+
+    def test_staged_scans_a_renamed_file(self):
+        work, _ = self.scratch("one")
+        self.commit(work, "old.txt", "one\ntwo\nask %s\n" % WORD, "add a file", push=False)
+        self.git(work, "mv", "old.txt", "new.txt")
+        rc, out = self.gate("scan", "--staged", cwd=work)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("leak-gate: new.txt:3: a term on the list\n", out)
+        self.assertIn("1 staged file(s), 2 term(s), 1 hit(s)", out)
+
+    def test_a_file_that_is_not_scanned_is_counted_as_such(self):
+        work, _ = self.scratch("one")
+        with open(work / "a.bin", "w") as fh:
+            fh.write("ask %s\n\0\n" % WORD)
+        self.git(work, "add", "a.bin")
+        self.git(work, "update-index", "--add", "--cacheinfo", "160000,%s,sub" % self.tip(work))
+        rc, out = self.gate("scan", "--staged", cwd=work)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 staged file(s), 2 term(s), 0 hit(s); not scanned: 1 binary file(s), 1 submodule(s)", out)
+        rc, out = self.gate("scan", "--all", cwd=work)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 indexed file(s), 2 term(s), 0 hit(s); not scanned: 1 binary file(s), 1 submodule(s)", out)
+
+    def test_an_index_with_a_conflict_exits_2(self):
+        work, _ = self.scratch("one")
+        self.git(work, "checkout", "-q", "-b", "side")
+        self.commit(work, "README.md", "ask %s\n" % WORD, "side", push=False)
+        self.git(work, "checkout", "-q", "main")
+        self.commit(work, "README.md", "another line\n", "main", push=False)
+        self.git(work, "merge", "-q", "side", ok=False)
+        for mode in ("--staged", "--all"):
+            with self.subTest(mode=mode):
+                rc, out = self.gate("scan", mode, cwd=work)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("conflict", out)
+
+    def test_staged_and_all_in_a_bare_repo_exit_2(self):
+        _, remote = self.scratch("one")
+        for mode in ("--staged", "--all"):
+            with self.subTest(mode=mode):
+                rc, out = self.gate("scan", mode, "--repo", str(remote))
+                self.assertEqual(rc, 2, out)
+                self.assertIn("no work tree", out)
+                rc, out = self.gate("scan", mode, cwd=self.tmp / "one" / ".git")
+                self.assertEqual(rc, 2, out)
+
+    def test_a_linked_work_tree_is_scanned_from_any_folder(self):
+        work, _ = self.scratch("one")
+        tree = self.tmp / "tree"
+        self.git(work, "worktree", "add", "-q", "-b", "topic", str(tree))
+        (tree / "sub").mkdir()
+        (tree / "top.txt").write_text("ask %s\n" % WORD)
+        self.git(tree, "add", "top.txt")
+        rc, out = self.gate("scan", "--staged", cwd=tree / "sub")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 staged file(s), 2 term(s), 1 hit(s)", out)
+        rc, out = self.gate("scan", "--all", "--repo", str(tree / "sub"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("2 indexed file(s), 2 term(s), 1 hit(s)", out)
+        self.git(tree, "commit", "-q", "-m", "topic work")
+        rc, out = self.push(tree, self.tip(tree), ref="refs/heads/topic", cwd=tree / "sub")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 commit(s) to push, 2 term(s), 1 hit(s)", out)
+
+    def test_a_submodule_is_scanned_from_inside_and_counted_from_outside(self):
+        lib, lib_remote = self.scratch("lib")
+        self.commit(lib, "deep/lib.txt", "ask %s\n" % WORD, "add lib")
+        work, _ = self.scratch("one")
+        self.git(work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib_remote), "sub")
+        rc, out = self.gate("scan", "--all", cwd=work / "sub" / "deep")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("leak-gate: deep/lib.txt:1: a term on the list\n", out)
+        self.assertIn("2 indexed file(s), 2 term(s), 1 hit(s)", out)
+        rc, out = self.gate("scan", "--all", cwd=work)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 indexed file(s), 2 term(s), 0 hit(s); not scanned: 1 submodule(s)", out)
+
+    def test_a_staged_file_the_index_list_lacks_exits_2(self):
+        work, _ = self.scratch("one")
+        (work / "a.txt").write_text("ask %s\n" % WORD)
+        self.git(work, "add", "a.txt")
+        for mode in ("--staged", "--all"):
+            with self.subTest(mode=mode):
+                with self.blind("ls-files"):
+                    rc, out = self.inside("scan", mode, "--repo", str(work))
+                self.assertEqual(rc, 2, out)
+                self.assertIn("a staged file is missing from the index", out)
+        rc, out = self.inside("scan", "--staged", "--repo", str(work))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 staged file(s)", out)
+
+    # --- watch
+
+    def test_watch_follows_the_url_in_the_repos_file(self):
+        self.watched("site")
+        self.assertEqual(self.gate("watch")[0], 0)
+        moved, there = self.scratch("moved")
+        self.commit(moved, "a.txt", "ask %s\n" % WORD, "add a")
+        (self.cfg / "repos.txt").write_text("site %s\n" % there)
+        rc, out = self.gate("watch")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue([a for a in self.alerts() if "site: listed term at a.txt:1 in commit" in a], self.alerts())
+
+    def test_watch_prints_how_much_it_scanned(self):
+        (one, _), = self.watched("one")
+        self.commit(one, "b.txt", "fine\n", "add b")
+        self.assertIn("one: ok, 2 file(s), 2 commit(s), 0 hit(s), main", self.gate("watch")[1])
+        self.assertIn("one: ok, 0 commit(s), 0 hit(s), main", self.gate("watch")[1])
+        self.commit(one, "c.txt", "fine\n", "add c")
+        self.assertIn("one: ok, 1 commit(s), 0 hit(s), main", self.gate("watch")[1])
+
+    def test_watch_scans_again_when_the_recorded_tips_are_unknown(self):
+        (one, _), = self.watched("one")
+        self.commit(one, "a.txt", "ask %s\n" % WORD, "add a")
+        self.assertEqual(self.gate("watch")[0], 1)
+        self.assertEqual(self.gate("ack")[0], 0)
+        (self.state / "one.tips").write_text("%s\nwhat is this\n" % ("1" * 40))
+        rc, out = self.gate("watch")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("one: ok, 2 commit(s), 1 hit(s)", out)
+
+    def test_watch_first_run_reads_a_tree_with_a_submodule(self):
+        (one, _), = self.watched("one")
+        self.git(one, "update-index", "--add", "--cacheinfo", "160000,%s,sub" % self.tip(one))
+        self.commit(one, "a.txt", "ask %s\n" % WORD, "add a")
+        rc, out = self.gate("watch")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("one: ok, 2 file(s), 2 commit(s), 2 hit(s)", out)
+
+    def test_watch_that_scans_no_commit_where_one_is_new_exits_2(self):
+        (one, _), = self.watched("one")
+        self.assertEqual(self.gate("watch")[0], 0)
+        self.commit(one, "a.txt", "ask %s\n" % WORD, "add a")
+        said = []
+        with mock.patch.dict(os.environ, self.env, clear=True), self.blind("rev-list"):
+            rc = watch.run(self.cfg / "terms.txt", None, self.cfg / "repos.txt", self.state, say=said.append)
+        self.seen += "\n".join(said)
+        self.assertEqual(rc, 2, said)
+        self.assertIn("one: scan failed; tips not advanced, will retry", self.alerts()[-1])
+        self.assertEqual(self.gate("watch")[0], 1)                     # the next run scans the commit
 
 
 if __name__ == "__main__":
