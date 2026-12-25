@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from . import rules
-from .scan import ScanError, Scanner, git
+from .scan import ScanError, Scanner, git, shown
 
 FETCH_FAILS = 4          # alert when this many fetches in a row failed
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -136,7 +136,7 @@ class Watch:
             self.alert("%s: scan failed; tips not advanced, will retry" % name)
             return "scan failed", False
         for sha, path, n in scanner.hits:
-            self.alert("%s: listed term at %s:%s in commit %s" % (name, path, n, sha))
+            self.alert("%s: listed term at %s:%s in commit %s" % (name, shown(path), n, sha))
         tips_f.write_text("\n".join(tips) + "\n")
         main_f.write_text(main_new + "\n")
         return "ok, %d hit(s), %s %s" % (len(scanner.hits), head or "no default branch", main_new[:12]), True

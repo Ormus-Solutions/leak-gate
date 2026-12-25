@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, rules, watch
-from .scan import ScanError, Scanner, git
+from .scan import ScanError, Scanner, git, shown
 
 
 def _home(env, default):
@@ -68,7 +68,7 @@ def scan(args, cfg):
         return 2
     for sha, path, n in scanner.hits:
         where = "" if args.push is None else "commit %s " % sha
-        print("leak-gate: %s%s:%s: a term on the list" % (where, path, n))
+        print("leak-gate: %s%s:%s: a term on the list" % (where, shown(path), n))
     print("leak-gate: %s, %d term(s), %d hit(s)" % (what, len(terms), len(scanner.hits)))
     return 1 if scanner.hits else 0
 

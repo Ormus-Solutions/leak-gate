@@ -178,12 +178,12 @@ Other alerts:
 |---|---|---|
 | 0 | no hit | every repo scanned, no new alert |
 | 1 | at least one hit | this run wrote an alert |
-| 2 | cannot scan: no list, no repo, git failed | cannot scan: no list, no repos file, a clone, fetch or scan failed |
+| 2 | cannot scan: no list, no repo, git failed, a diff it cannot read | cannot scan: no list, no repos file, a clone, fetch or scan failed |
 
 ## Limits: what it does not catch
 
 - **Anything you did not list.** It knows only your terms. It is not a key scanner: it has no rules for the shapes of API keys, tokens or private keys. Use [gitleaks](https://github.com/gitleaks/gitleaks) for those, beside this.
-- **File names.** Only file content and commit messages are tested. A term in a path is not a hit, and a hit line prints the path as it is.
+- **File names.** Only file content and commit messages are tested. A term in a path is not a hit. A hit line prints the path as it is, or in double quotes with escapes (`"new\nline.txt"`) when the path holds a control character or a byte that is not UTF-8.
 - **Binary files.** A file with a NUL byte in its first 8000 bytes is skipped.
 - **Author names and e-mails, branch names, tag names and tag messages.** `watch` fetches branches only, so a commit that only a tag reaches is not scanned.
 - **Text outside git.** Issues, pull request text, release notes and wikis are not read.
@@ -204,7 +204,7 @@ Run with Python 3.14.7 and git 2.55.0 on Linux. The lock uses `fcntl`, so Window
 bash scripts/check.sh
 ```
 
-The gate checks that each file parses, runs the tests (37, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The gate checks that each file parses, runs the tests (47, on an invented term list and scratch repos under a temporary folder) and greps the tracked files for home paths, private addresses and mail addresses. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
