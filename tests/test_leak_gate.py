@@ -1358,6 +1358,175 @@ class Reach(Case):
                 self.assertEqual(rc, 1, out)
                 self.assertIn("a.txt:1: a term on the list", out)
 
+    # --- git's environment
+
+    def under(self, **env):
+        """The next runs get these names in their environment, as a hook of git or a script would set them."""
+        return mock.patch.dict(self.env, env)
+
+    def two(self):
+        """A clean repo, and another one with a listed word staged."""
+        mine, _ = self.scratch("mine")
+        other, _ = self.scratch("other")
+        (other / "z.txt").write_text("ask %s\n" % WORD)
+        self.git(other, "add", "z.txt")
+        return mine, other
+
+    def hook(self, work, line):
+        """A pre-commit hook of one line, with a leak-gate command on the PATH."""
+        self.hooks(work)
+        (work / ".git" / "hooks" / "pre-push").unlink()
+        (work / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n%s\n" % line)
+
+    def stopped(self, cwd, *args, repo=None):
+        """A commit that the hook must stop. Returns what git and the hook printed."""
+        before = self.tip(repo or cwd)
+        r = self.git(cwd, *args, ok=False)
+        self.seen += r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.tip(repo or cwd), before)
+        return r.stdout + r.stderr
+
+    def test_repo_flag_is_not_overruled_by_the_environment_of_git(self):
+        mine, other = self.two()
+        cases = {"GIT_DIR": mine / ".git", "GIT_WORK_TREE": mine, "GIT_INDEX_FILE": mine / ".git" / "index",
+                 "GIT_OBJECT_DIRECTORY": mine / ".git" / "objects", "GIT_COMMON_DIR": mine / ".git"}
+        for mode in ("--all", "--staged"):
+            rc, out = self.gate("scan", mode, "--repo", str(other), cwd=self.tmp)
+            self.assertEqual(rc, 1, out)
+            for name, value in cases.items():
+                with self.subTest(mode=mode, name=name), self.under(**{name: str(value)}):
+                    rc, out = self.gate("scan", mode, "--repo", str(other), cwd=self.tmp)
+                    self.assertEqual(rc, 2, out)
+                    self.assertNotIn(" hit(s)", out)
+                    self.assertIn("nothing scanned", out)
+                    self.assertIn(name, out)
+        self.git(other, "commit", "-q", "-m", "add z")
+        sent = self.tip(other)
+        with self.under(GIT_DIR=str(mine / ".git")):
+            rc, out = self.push(self.tmp, sent, "0" * 40, "refs/heads/main", "--repo", str(other))
+        self.assertEqual(rc, 2, out)
+        self.assertNotIn(" hit(s)", out)
+
+    def test_repo_flag_that_names_no_repo_exits_2_under_the_environment_of_git(self):
+        mine, other = self.two()
+        (self.tmp / "empty").mkdir()
+        for mode in ("--all", "--staged"):
+            with self.subTest(mode=mode), self.under(GIT_DIR=str(other / ".git")):
+                rc, out = self.gate("scan", mode, "--repo", str(self.tmp / "empty"), cwd=self.tmp)
+                self.assertEqual(rc, 2, out)
+                self.assertNotIn(" hit(s)", out)
+                self.assertIn("--repo names no repo", out)
+
+    def test_a_run_in_one_repo_under_an_environment_that_names_another_exits_2(self):
+        mine, other = self.two()
+        for name, value in (("GIT_DIR", mine / ".git"), ("GIT_INDEX_FILE", mine / ".git" / "index"),
+                            ("GIT_WORK_TREE", mine)):
+            for mode in ("--all", "--staged"):
+                with self.subTest(name=name, mode=mode), self.under(**{name: str(value)}):
+                    rc, out = self.gate("scan", mode, cwd=other)
+                    self.assertEqual(rc, 2, out)
+                    self.assertNotIn(" hit(s)", out)
+                    self.assertIn(name, out)
+
+    def test_a_hook_that_names_another_repo_never_passes_on_the_wrong_one(self):
+        """git gives a hook GIT_INDEX_FILE, and in a linked work tree GIT_DIR: both name the repo of the commit."""
+        mine, other = self.two()
+        tree = self.tmp / "tree"
+        self.git(mine, "worktree", "add", "-q", "-b", "topic", str(tree))
+        self.hook(mine, 'leak-gate scan --all --repo "%s"' % other)
+        (mine / "README.md").write_text("changed, and clean\n")
+        (tree / "README.md").write_text("changed, and clean\n")
+        for cwd, args in ((tree, ["-a"]), (mine, ["-a"]), (mine, ["README.md"])):
+            with self.subTest(cwd=cwd.name, args=args):
+                out = self.stopped(cwd, "commit", "-q", "-m", "a clean change", *args)
+                self.assertNotIn(" hit(s)", out)
+                self.assertIn("leak-gate: the environment of git (", out)
+        self.git(mine, "add", "README.md")
+        out = self.stopped(mine, "commit", "-q", "-m", "a clean change")       # here git names the index as .git/index
+        self.assertIn("leak-gate: z.txt:1: a term on the list", out)
+        self.git(mine, "reset", "-q")
+        self.hook(mine, 'env -u GIT_DIR -u GIT_INDEX_FILE leak-gate scan --all --repo "%s"' % other)
+        for cwd, args in ((tree, ["-a"]), (mine, ["-a"]), (mine, ["README.md"])):
+            with self.subTest(cwd=cwd.name, args=args, without="the two names"):
+                out = self.stopped(cwd, "commit", "-q", "-m", "a clean change", *args)
+                self.assertIn("leak-gate: z.txt:1: a term on the list", out)
+                self.assertIn("2 indexed file(s), 2 term(s), 1 hit(s)", out)
+
+    def test_a_hook_that_names_its_own_repo_scans_what_the_commit_holds(self):
+        mine, _ = self.scratch("mine")
+        self.commit(mine, "sub/b.txt", "fine\n", "add b", push=False)
+        tree = self.tmp / "tree"
+        self.git(mine, "worktree", "add", "-q", "-b", "topic", str(tree))
+        for line in ("leak-gate scan --staged --repo .", "leak-gate scan --staged --repo sub", "leak-gate scan --staged",
+                     "cd sub && leak-gate scan --staged", 'leak-gate scan --staged --repo "$(pwd)"'):
+            self.hook(mine, line)
+            for work in (mine, tree):
+                (work / "README.md").write_text("ask %s\n" % WORD)
+                for cwd, args in ((work, ["-a"]), (work / "sub", ["../README.md"])):
+                    with self.subTest(line=line, work=work.name, args=args):
+                        out = self.stopped(cwd, "commit", "-q", "-m", "change it", *args)
+                        self.assertIn("README.md:1: a term on the list", out)
+                        self.assertIn("1 staged file(s), 2 term(s), 1 hit(s)", out)
+            with self.subTest(line=line, form="--git-dir and --work-tree"):
+                out = self.stopped(self.tmp, "--git-dir=%s" % (mine / ".git"), "--work-tree=%s" % mine,
+                                   "commit", "-q", "-a", "-m", "change it", repo=mine)
+                self.assertIn("1 staged file(s), 2 term(s), 1 hit(s)", out)
+
+    def test_a_repo_that_only_the_environment_of_git_names_is_scanned(self):
+        _, other = self.two()
+        gitdir = self.tmp / "apart.git"
+        (other / ".git").rename(gitdir)
+        with self.under(GIT_DIR=str(gitdir), GIT_WORK_TREE=str(other)):
+            for cwd in (other, self.tmp):
+                with self.subTest(cwd=cwd.name):
+                    rc, out = self.gate("scan", "--all", cwd=cwd)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("2 indexed file(s), 2 term(s), 1 hit(s)", out)
+        (other / ".git").symlink_to(gitdir)         # only to put the example hooks into the git folder
+        self.hooks(other)
+        (other / ".git").unlink()
+        r = self.git(self.tmp, "--git-dir=%s" % gitdir, "--work-tree=%s" % other, "commit", "-q", "-m", "add z", ok=False)
+        self.seen += r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("1 staged file(s), 2 term(s), 1 hit(s)", r.stdout + r.stderr)
+        with self.under(GIT_DIR=str(gitdir), GIT_INDEX_FILE=str(self.tmp / "an-index")):
+            rc, out = self.gate("scan", "--all", cwd=other)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("GIT_INDEX_FILE) names another repo or index", out)
+
+    def test_a_work_tree_setting_that_points_into_another_repo_exits_2(self):
+        mine, other = self.two()
+        for mode in ("--all", "--staged"):
+            with self.subTest(mode=mode, by="core.worktree"):
+                self.git(other, "config", "core.worktree", str(mine))
+                rc, out = self.gate("scan", mode, "--repo", str(other))
+                self.git(other, "config", "--unset", "core.worktree")
+                self.assertEqual(rc, 2, out)
+                self.assertNotIn(" hit(s)", out)
+                self.assertIn("is in another repo", out)
+
+    def test_watch_reads_its_own_clones_whatever_the_environment_of_git_names(self):
+        (work, remote), = self.watched("one")
+        self.commit(work, "a.txt", "ask %s\n" % WORD, "add a")
+        mine, _ = self.scratch("mine")
+        self.git(mine, "update-ref", "refs/remotes/origin/keep", "HEAD")
+
+        def state():
+            return (mine / ".git" / "config").read_bytes(), self.git(mine, "for-each-ref").stdout, \
+                self.git(mine, "status", "--porcelain").stdout
+
+        before = state()
+        cases = {"GIT_DIR": mine / ".git", "GIT_WORK_TREE": mine, "GIT_INDEX_FILE": mine / ".git" / "index",
+                 "GIT_OBJECT_DIRECTORY": mine / ".git" / "objects", "GIT_COMMON_DIR": mine / ".git",
+                 "GIT_NAMESPACE": "apart"}
+        for n, (name, value) in enumerate(cases.items()):
+            with self.subTest(name=name), self.under(**{name: str(value)}):
+                rc, out = self.gate("watch", "--state", str(self.tmp / ("state%d" % n)), cwd=self.tmp)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("one: ok, 2 file(s), 2 commit(s), 2 hit(s), main", out)
+                self.assertEqual(state(), before)
+
     # --- the invariant
 
     def test_no_mode_passes_on_nothing_where_something_is(self):
